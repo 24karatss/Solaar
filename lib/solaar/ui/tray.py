@@ -35,17 +35,20 @@ from solaar.i18n import _
 from . import action
 from . import icons
 from . import window
-from .about import about
 
 logger = logging.getLogger(__name__)
 
-_TRAY_ICON_SIZE = 48
 _MENU_ICON_SIZE = Gtk.IconSize.LARGE_TOOLBAR
 
 
 class GtkSignal(Enum):
     ACTIVATE = "activate"
     SCROLL_EVENT = "scroll-event"
+
+
+def _open_rules(*_args):
+    window.popup()
+    window._open_rules()
 
 
 def _create_menu(quit_handler):
@@ -57,11 +60,60 @@ def _create_menu(quit_handler):
     menu.append(no_receiver)
     menu.append(Gtk.SeparatorMenuItem.new())
 
-    menu.append(action.make_image_menu_item(_("About %s") % NAME, "help-about", about.show))
-    menu.append(action.make_image_menu_item(_("Quit %s") % NAME, "application-exit", quit_handler))
+    menu.append(action.make_image_menu_item(_("Open %s") % NAME, None, lambda _item: window.popup()))
+    menu.append(action.make_image_menu_item(_("Rules"), None, _open_rules))
+    menu.append(Gtk.SeparatorMenuItem.new())
+    menu.append(action.make_image_menu_item(_("Quit %s") % NAME, None, quit_handler))
 
     menu.show_all()
     return menu
+
+
+# the status icon: a mouse outline that doubles as a battery gauge, drawn as GNOME symbolic icons
+# so the top bar recolours it (share/solaar/icons/solaar-tray-*-symbolic.svg)
+def _tray_icon_name(device):
+    if device is None or not device.online:
+        return "solaar-tray-disconnected-symbolic"
+    state = window._battery_state(device)
+    if state is None:
+        return "solaar-tray-full-symbolic"
+    _text, percent, grade, charging, _icon_name = state
+    if charging:
+        grade = "charging"
+    elif grade == "good" and (percent is None or percent >= 70):
+        grade = "full"
+    return f"solaar-tray-{grade}-symbolic"
+
+
+def _icon_dir():
+    """The folder holding the tray icons: the source tree's share/ when run from source, else the installed one."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = [os.path.join(here, "..", "..", "..", "share", "solaar", "icons")]
+    candidates += [os.path.join(d, "solaar", "icons") for d in GLib.get_system_data_dirs()]
+    for folder in candidates:
+        if os.path.isfile(os.path.join(folder, "solaar-tray-full-symbolic.svg")):
+            return os.path.normpath(folder)
+    return ""
+
+
+def _menu_battery_icon(device):
+    """GNOME's own battery icons for the menu rows, so the Shell recolours them too."""
+    if not device.online:
+        return "battery-missing-symbolic"
+    state = window._battery_state(device)
+    if state is None or state[1] is None:
+        return "battery-missing-symbolic"
+    rounded = min(100, max(0, round(state[1] / 10) * 10))
+    charging = "-charged" if state[3] and rounded == 100 else "-charging" if state[3] else ""
+    name = f"battery-level-{rounded}{charging}-symbolic"
+    return name if Gtk.IconTheme.get_default().has_icon(name) else "battery-missing-symbolic"
+
+
+def _menu_label(device):
+    if not device.online:
+        return f"{device.name} · " + _("Offline")
+    state = window._battery_state(device)
+    return f"{device.name} · {state[0]}" if state else device.name
 
 
 _last_scroll = 0
@@ -154,21 +206,12 @@ try:
 
     logger.debug(f"using {'Ayatana ' if ayatana_appindicator_found else ''}AppIndicator3")
 
-    # Defense against AppIndicator3 bug that treats files in current directory as icon files
-    # https://bugs.launchpad.net/ubuntu/+source/libappindicator/+bug/1363277
-    # Defense against bug that shows up in XFCE 4.16 where icons are not upscaled
-    def _icon_file(icon_name):
-        if gtk.tray_icon_size is None and not os.path.isfile(icon_name):
-            return icon_name
-        icon_info = Gtk.IconTheme.get_default().lookup_icon(
-            icon_name, gtk.tray_icon_size or _TRAY_ICON_SIZE, Gtk.IconLookupFlags.FORCE_SVG
-        )
-        return icon_info.get_filename() if icon_info else icon_name
-
     def _create(menu):
-        icons._init_icon_paths()
-        ind = AppIndicator3.Indicator.new(
-            "indicator-solaar", _icon_file(icons.TRAY_INIT), AppIndicator3.IndicatorCategory.HARDWARE
+        ind = AppIndicator3.Indicator.new_with_path(
+            "indicator-solaar",
+            _tray_icon_name(None),
+            AppIndicator3.IndicatorCategory.HARDWARE,
+            _icon_dir(),
         )
         ind.set_title(NAME)
         ind.set_status(AppIndicator3.IndicatorStatus.ACTIVE)
@@ -187,21 +230,14 @@ try:
         indicator.set_status(AppIndicator3.IndicatorStatus.ACTIVE)
 
     def _update_tray_icon():
-        if _picked_device and gtk.battery_icons_style != "solaar":
+        if _picked_device:
             _ignore, _ignore, name, device = _picked_device
-            battery_level = device.battery_info.level if device.battery_info is not None else None
-            battery_charging = device.battery_info.charging() if device.battery_info is not None else None
-            tray_icon_name = icons.battery(battery_level, battery_charging)
             description = f"{name}: {device.status_string()}"
         else:
             # there may be a receiver, but no peripherals
-            tray_icon_name = icons.TRAY_OKAY if _devices_info else icons.TRAY_INIT
-
-            description_lines = _generate_description_lines()
-            description = "\n".join(description_lines).rstrip("\n")
-
-        # icon_file = icons.icon_file(icon_name, _TRAY_ICON_SIZE)
-        _icon.set_icon_full(_icon_file(tray_icon_name), description)
+            device = None
+            description = "\n".join(_generate_description_lines()).rstrip("\n")
+        _icon.set_icon_full(_tray_icon_name(device), description)
 
     def attention(reason=None):
         if _icon.get_status() != AppIndicator3.IndicatorStatus.ATTENTION:
@@ -307,12 +343,14 @@ def _pick_device_with_lowest_battery():
     picked_level = 1000
 
     for info in _devices_info:
-        if info[1] is None:  # is receiver
+        if info[1] is None or not info[-1].online:  # receiver, or not connected
             continue
         level = info[-1].battery_info.level if info[-1].battery_info is not None else None
         if level is not None and picked_level > level:
             picked = info
             picked_level = level or 0
+    if picked is None:  # connected, but none reports a level
+        picked = next((i for i in _devices_info if i[1] is not None and i[-1].online), None)
 
     logger.debug("picked device with lowest battery: %s", picked)
 
@@ -341,8 +379,7 @@ def _add_device(device):
     new_device_info = (receiver_path, device.number, device.name, device)
     _devices_info.insert(index, new_device_info)
 
-    label = ("   " if device.number else "") + device.name
-    new_menu_item = action.make_image_menu_item(label, None, window.popup, receiver_path, device.number)
+    new_menu_item = action.make_image_menu_item(device.name, None, window.popup, receiver_path, device.number)
     _menu.insert(new_menu_item, index)
 
     return index
@@ -365,8 +402,10 @@ def _add_receiver(receiver):
     index = len(_devices_info)
     new_receiver_info = (receiver.path, None, receiver.name, None)
     _devices_info.insert(index, new_receiver_info)
-    icon_name = icons.device_icon_name(receiver.name, receiver.kind)
-    new_menu_item = action.make_image_menu_item(receiver.name, icon_name, window.popup, receiver.path)
+    # receivers keep their place in the list but aren't shown: the menu lists devices only
+    new_menu_item = action.make_image_menu_item(receiver.name, None, window.popup, receiver.path)
+    new_menu_item.set_no_show_all(True)
+    new_menu_item.hide()
     _menu.insert(new_menu_item, index)
     return 0
 
@@ -388,13 +427,8 @@ def _update_menu_item(index, device):
         return None
     menu_items = _menu.get_children()
     menu_item = menu_items[index]
-    level = device.battery_info.level if device.battery_info is not None else None
-    charging = device.battery_info.charging() if device.battery_info is not None else None
-    icon_name = icons.battery(level, charging)
-    menu_item.label.set_label(("  " if 0 < device.number <= 6 else "") + device.name + ": " + device.status_string())
-    image_widget = menu_item.icon
-    image_widget.set_sensitive(bool(device.online))
-    image_widget.set_from_icon_name(icon_name, _MENU_ICON_SIZE)
+    menu_item.label.set_label(_menu_label(device))
+    menu_item.icon.set_from_icon_name(_menu_battery_icon(device), _MENU_ICON_SIZE)
 
 
 # for which device to show the battery info in systray, if more than one

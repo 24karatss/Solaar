@@ -16,6 +16,7 @@
 ## 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
 import logging
+import re
 
 from enum import Enum
 from threading import Timer
@@ -35,6 +36,7 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk  # NOQA: E402
 from gi.repository import GLib  # NOQA: E402
 from gi.repository import Gtk  # NOQA: E402
+from gi.repository import Pango  # NOQA: E402
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +65,21 @@ def _read_async(setting, force_read, sbox, device_is_online, sensitive):
     ui_async(_do_read, setting, force_read, sbox, device_is_online, sensitive)
 
 
+def _unlock(sbox):
+    """Let Solaar change this setting from now on (what the old lock button did)."""
+    icon = sbox._change_icon
+    if getattr(icon, "_allowed", None) is True:
+        return
+    _change_icon(True, icon)
+    device = sbox.setting._device
+    if device.persister:
+        device.persister.set_sensitivity(sbox.setting.name, True)
+
+
 def _write_async(setting, value, sbox, sensitive=True, key=None):
+    # a change made in the window (sensitive=True) unlocks the setting; changes from rules pass None
+    if sbox is not None and sensitive is True:
+        _unlock(sbox)
     def _do_write(_s, v, sb, key):
         try:
             if key is None:
@@ -173,6 +189,340 @@ class SliderControl(Gtk.Scale, Control):
     def do_change(self):
         self.timer.cancel()
         self.update()
+
+
+class RangeRowControl(SliderControl):
+    """A slider under its row title, with the value shown in accent on the right (as in the Figma design)."""
+
+    def __init__(self, sbox, delegate=None):
+        super().__init__(sbox, delegate)
+        self.set_draw_value(False)
+        self._value_label = Gtk.Label(xalign=1)
+        self._value_label.get_style_context().add_class("sf-setting-value")
+        self.connect(GtkSignal.VALUE_CHANGED.value, lambda *_a: self._show_value())
+
+    def _show_value(self):
+        value = self.get_value()
+        name = self.sbox.setting.name
+        if name == "pointer_speed" and value == 256:
+            text = _("Normal") + " · 256"
+        elif "duration" in name:
+            text = _format_seconds(value)
+        else:
+            text = str(value)
+        self._value_label.set_text(text)
+
+    def set_value(self, value):
+        result = super().set_value(value)
+        self._show_value()
+        return result
+
+    def layout(self, sbox, label, change, spinner, failed):
+        sbox.set_orientation(Gtk.Orientation.VERTICAL)
+        sbox.set_spacing(10)
+        head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        head.pack_start(label, True, True, 0)
+        head.pack_end(change, False, False, 0)
+        head.pack_end(self._value_label, False, False, 0)
+        head.pack_end(spinner, False, False, 0)
+        head.pack_end(failed, False, False, 0)
+        sbox.pack_start(head, False, False, 0)
+        sbox.pack_start(self, False, False, 0)
+        if sbox.setting.name == "pointer_speed":
+            scale = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+            for text, pack in ((_("Slower"), scale.pack_start), (_("Faster"), scale.pack_end)):
+                lbl = Gtk.Label(label=text)
+                lbl.get_style_context().add_class("sf-faint")
+                lbl.get_style_context().add_class("sf-caption")
+                pack(lbl, False, False, 0)
+            sbox.pack_start(scale, False, False, 0)
+        return self
+
+
+def _format_seconds(value):
+    value = int(value)
+    if value >= 60 and value % 60 == 0:
+        return f"{value // 60} min"
+    return f"{value} s"
+
+
+_DURATION_PRESETS = (5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600)
+
+
+def choice_list(popover, items, current, on_pick):
+    """Fill a popover with the design's choice list: rounded panel, one row per choice,
+    a tick on the current one. items: [(value, text)]. on_pick(value) runs on a click."""
+    for child in popover.get_children():
+        popover.remove(child)
+    ctx = popover.get_style_context()
+    ctx.add_class("sf-popover")
+    ctx.add_class("sf-menu")
+    listbox = Gtk.ListBox()
+    listbox.set_selection_mode(Gtk.SelectionMode.NONE)
+    listbox.get_style_context().add_class("sf-choices")
+    for value, text in items:
+        row = Gtk.ListBoxRow()
+        row._value = value
+        line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        label = Gtk.Label(label=text, xalign=0)
+        line.pack_start(label, True, True, 0)
+        tick = Gtk.Image.new_from_icon_name("object-select-symbolic", Gtk.IconSize.MENU)
+        tick.set_opacity(1 if value == current else 0)
+        line.pack_end(tick, False, False, 0)
+        if value == current:
+            row.get_style_context().add_class("current")
+        row.add(line)
+        listbox.add(row)
+
+    def _activated(_lb, row):
+        popover.popdown()
+        on_pick(row._value)
+
+    listbox.connect("row-activated", _activated)
+    if len(items) > 8:
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_min_content_height(300)
+        scroll.set_propagate_natural_width(True)
+        scroll.add(listbox)
+        popover.add(scroll)
+    else:
+        popover.add(listbox)
+    popover.get_child().show_all()
+
+
+class DurationControl(Gtk.MenuButton, Control):
+    """A pill showing a time ("30 s") that opens a list of preset times."""
+
+    def __init__(self, sbox, delegate=None):
+        super().__init__()
+        self.init(sbox, delegate)
+        self.get_style_context().add_class("sf-dropdown")
+        self.set_valign(Gtk.Align.CENTER)
+        self._value = None
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self._label = Gtk.Label(label="…")
+        box.pack_start(self._label, False, False, 0)
+        arrow = Gtk.Image.new_from_icon_name("pan-down-symbolic", Gtk.IconSize.MENU)
+        box.pack_start(arrow, False, False, 0)
+        self.add(box)
+        low, high = sbox.setting.range
+        self._presets = [p for p in _DURATION_PRESETS if low <= p <= high]
+        self._popover = Gtk.Popover()
+        self.set_popover(self._popover)
+
+    def layout(self, sbox, label, change, spinner, failed):
+        sbox.pack_start(label, True, True, 0)
+        sbox.pack_end(change, False, False, 0)
+        sbox.pack_end(self, False, False, 0)
+        sbox.pack_end(spinner, False, False, 0)
+        sbox.pack_end(failed, False, False, 0)
+        return self
+
+    def _fill(self):
+        values = sorted(set(self._presets) | ({self._value} if self._value is not None else set()))
+        choice_list(self._popover, [(v, _format_seconds(v)) for v in values], self._value, lambda v: self._chosen(None, v))
+
+    def _chosen(self, _item, value):
+        self._value = value
+        self._label.set_text(_format_seconds(value))
+        if self.get_sensitive():
+            self.delegate.update()
+
+    def get_value(self):
+        return self._value
+
+    def set_value(self, value):
+        if isinstance(value, dict):
+            value = next(iter(value.values()))
+        if value is None:
+            return
+        self._value = int(value)
+        self._label.set_text(_format_seconds(self._value))
+        self._fill()
+
+
+class DropdownChoiceControl(Gtk.MenuButton, Control):
+    """A pill showing the current choice ("Linux ⌄") that opens the list of choices."""
+
+    def __init__(self, sbox, delegate=None):
+        super().__init__()
+        self.init(sbox, delegate)
+        self.get_style_context().add_class("sf-dropdown")
+        self.set_valign(Gtk.Align.CENTER)
+        self._value = None
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self._label = Gtk.Label(label="…")
+        self._label.set_ellipsize(Pango.EllipsizeMode.END)
+        self._label.set_max_width_chars(18)
+        box.pack_start(self._label, False, False, 0)
+        box.pack_start(Gtk.Image.new_from_icon_name("pan-down-symbolic", Gtk.IconSize.MENU), False, False, 0)
+        self.add(box)
+        self._popover = Gtk.Popover()
+        self._items = {int(c): _(str(c)) for c in sbox.setting.choices}
+        self.set_popover(self._popover)
+        self._fill()
+
+    def _fill(self):
+        choice_list(self._popover, list(self._items.items()), self._value, lambda v: self._chosen(None, v))
+
+    def _chosen(self, _item, value):
+        self._show(value)
+        if self.get_sensitive():
+            self.delegate.update()
+
+    def _show(self, value):
+        self._value = value
+        self._label.set_text(self._items.get(value, str(value)))
+        self._fill()
+
+    def get_value(self):
+        return self._value
+
+    def set_value(self, value):
+        if isinstance(value, dict):
+            value = next(iter(value.values()))
+        if value is not None:
+            self._show(int(value))
+
+    def layout(self, sbox, label, change, spinner, failed):
+        sbox.pack_start(label, True, True, 0)
+        sbox.pack_end(change, False, False, 0)
+        sbox.pack_end(self, False, False, 0)
+        sbox.pack_end(spinner, False, False, 0)
+        sbox.pack_end(failed, False, False, 0)
+        return self
+
+
+class SegmentedChoiceControl(Gtk.Box, Control):
+    """A few choices side by side in a tray, the current one highlighted."""
+
+    _NAMES = {"disabled": "Off"}
+
+    def __init__(self, sbox, delegate=None):
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        self.init(sbox, delegate)
+        self.get_style_context().add_class("sf-segmented")
+        self.set_valign(Gtk.Align.CENTER)
+        self._buttons = {}
+        self._updating = False
+        group = None
+        for choice in sbox.setting.choices:
+            text = _(str(choice))
+            text = self._NAMES.get(text.lower(), text)
+            button = Gtk.RadioButton.new_with_label_from_widget(group, text)
+            button.set_mode(False)  # draw as a button, not a radio circle
+            group = group or button
+            button.connect(GtkSignal.TOGGLED.value, self._toggled, int(choice))
+            self.pack_start(button, False, False, 0)
+            self._buttons[int(choice)] = button
+        self._value = None
+
+    def _toggled(self, button, value):
+        if self._updating or not button.get_active():
+            return
+        self._value = value
+        if self.get_sensitive():
+            self.delegate.update()
+
+    def get_value(self):
+        return self._value
+
+    def set_value(self, value):
+        if value is None:
+            return
+        self._updating = True
+        try:
+            self._value = int(value)
+            if self._value in self._buttons:
+                self._buttons[self._value].set_active(True)
+        finally:
+            self._updating = False
+
+
+class HostCardsControl(Gtk.Box, Control):
+    """Easy-Switch: one card per host, the current one highlighted. Switching asks first,
+    because the device then leaves this computer."""
+
+    def __init__(self, sbox, delegate=None):
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, homogeneous=True)
+        self.init(sbox, delegate)
+        self._cards = {}
+        self._value = None
+        for choice in sbox.setting.choices:
+            number, _sep, host = str(choice).partition(":")
+            card = Gtk.Button()
+            card.get_style_context().add_class("sf-host")
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            badge = Gtk.Label(label=number, xalign=0.5)
+            badge.get_style_context().add_class("sf-host-number")
+            badge.set_halign(Gtk.Align.START)
+            name = Gtk.Label(label=host or _("Host %s") % number, xalign=0)
+            name.get_style_context().add_class("sf-host-name")
+            name.set_ellipsize(Pango.EllipsizeMode.END)
+            card._state = Gtk.Label(label="", xalign=0)
+            card._state.get_style_context().add_class("sf-host-state")
+            box.pack_start(badge, False, False, 0)
+            box.pack_start(name, False, False, 0)
+            box.pack_start(card._state, False, False, 0)
+            card.add(box)
+            card.connect(GtkSignal.CLICKED.value, self._clicked, int(choice), host or _("Host %s") % number)
+            self.pack_start(card, True, True, 0)
+            self._cards[int(choice)] = card
+
+    def _clicked(self, _card, value, host_name):
+        if value == self._value or not self.get_sensitive():
+            return
+        device = self.sbox.setting._device
+        dialog = Gtk.MessageDialog(
+            transient_for=self.get_toplevel(),
+            modal=True,
+            message_type=Gtk.MessageType.QUESTION,
+            buttons=Gtk.ButtonsType.NONE,
+            text=_("Switch %(device)s to %(host)s?") % {"device": device.codename, "host": host_name},
+        )
+        dialog.format_secondary_text(_("It will disconnect from this computer until you switch it back."))
+        dialog.add_button(_("Cancel"), Gtk.ResponseType.CANCEL)
+        dialog.add_button(_("Switch"), Gtk.ResponseType.OK)
+        response = dialog.run()
+        dialog.destroy()
+        if response == Gtk.ResponseType.OK:
+            self._value = value
+            self.delegate.update()
+
+    def get_value(self):
+        return self._value
+
+    def set_value(self, value):
+        if isinstance(value, dict):
+            value = next(iter(value.values()))
+        if value is None:
+            return
+        self._value = int(value)
+        for v, card in self._cards.items():
+            ctx = card.get_style_context()
+            (ctx.add_class if v == self._value else ctx.remove_class)("current")
+            card._state.set_text(_("This computer") if v == self._value else _("Switch to it"))
+
+    def layout(self, sbox, label, change, spinner, failed):
+        sbox.set_orientation(Gtk.Orientation.VERTICAL)
+        sbox.pack_start(self, True, True, 0)
+        # the cards are the whole row: Solaar's spinner and error icon go in a corner of the first card
+        overlay_parent = Gtk.Overlay()
+        sbox.remove(self)
+        overlay_parent.add(self)
+        tail = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        tail.set_halign(Gtk.Align.END)
+        tail.set_valign(Gtk.Align.START)
+        tail.set_margin_top(10)
+        tail.set_margin_end(10)
+        tail.pack_end(change, False, False, 0)
+        tail.pack_end(spinner, False, False, 0)
+        tail.pack_end(failed, False, False, 0)
+        overlay_parent.add_overlay(tail)
+        overlay_parent.set_overlay_pass_through(tail, True)
+        sbox.pack_start(overlay_parent, True, True, 0)
+        return self
 
 
 def _create_choice_control(sbox, delegate=None, choices=None):
@@ -326,6 +676,8 @@ class MultipleControl(Gtk.ListBox, Control):
         self._showing = True
         self.setup(sbox.setting)  # set up the data and boxes for the sub-controls
         btn = Gtk.Button(label=button_label)
+        btn.get_style_context().add_class("sf-dropdown")
+        btn.set_valign(Gtk.Align.CENTER)
         btn.connect(GtkSignal.CLICKED.value, self.toggle_display)
         self._button = btn
         hbox = Gtk.HBox(homogeneous=False, spacing=6)
@@ -1003,19 +1355,66 @@ def _change_click(button, sbox):
 def _change_icon(allowed, icon):
     if allowed in _allowables_icons:
         icon._allowed = allowed
-        icon.set_from_icon_name(_allowables_icons[allowed], Gtk.IconSize.LARGE_TOOLBAR)
+        icon.set_from_icon_name(_allowables_icons[allowed], Gtk.IconSize.MENU)
         icon.set_tooltip_text(_allowables_tooltips[allowed])
+        # no lock in the design: changing a setting unlocks it (see _write_async)
+        button = icon.get_parent()
+        if button is not None:
+            button.set_visible(False)
+            button.set_no_show_all(True)
+
+
+# Labels from the design for common settings: (title, subtitle)
+_FRIENDLY = {
+    "hires-smooth-invert": ("Natural scrolling", "Content moves with the wheel"),
+    "hires-smooth-resolution": ("High-resolution scrolling", "Smoother, finer steps. Turn off if scrolling feels too fast"),
+    "hires-scroll-mode": ("Send scrolling to my rules", "The wheel triggers rules instead of scrolling"),
+    "pointer_speed": ("Pointer speed", ""),
+    "backlight": ("Mode", ""),
+    "backlight_level": ("Brightness", "Used in Manual mode"),
+    "backlight_duration_hands_out": ("Fade out after", "Hands away from the keys"),
+    "backlight_duration_hands_in": ("Fade out after", "Hands near the keys"),
+    "backlight_duration_powered": ("Fade out after", "Plugged in"),
+    "fn-swap": ("Media keys first", "F1–F12 do their printed action. Hold Fn for F1–F12."),
+    "disable-keyboard-keys": ("Disabled keys", ""),
+    "multiplatform": ("Keyboard layout", ""),
+    "change-host": ("Easy-Switch", ""),
+}
+
+
+def _sentence_case(text):
+    text = str(text).strip()
+    words = text.split(" ")
+    # keep acronyms and names like "DPI" or "SmartShift" as they are
+    out = [words[0]] + [w if (w.isupper() or any(c.isupper() for c in w[1:])) else w.lower() for w in words[1:]]
+    return " ".join(out)
 
 
 def _create_sbox(s, _device):
     if not s.display:
         return
-    sbox = Gtk.HBox(homogeneous=False, spacing=6)
+    sbox = Gtk.HBox(homogeneous=False, spacing=12)
     sbox.setting = s
     sbox.kind = s.kind
     if s.description:
         sbox.set_tooltip_text(s.description)
-    lbl = Gtk.Label(label=s.label)
+    lbl = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+    lbl.set_valign(Gtk.Align.CENTER)
+    label_text, description = _FRIENDLY.get(s.name, (None, None))
+    if label_text is None:
+        label_text = _sentence_case(s.label)
+        description = (s.description or "").strip().split("\n")[0].strip()
+    title = Gtk.Label(label=label_text, xalign=0)
+    title.get_style_context().add_class("sf-setting-title")
+    lbl.pack_start(title, False, False, 0)
+    if description:
+        subtitle = Gtk.Label(label=description, xalign=0)
+        subtitle.get_style_context().add_class("sf-setting-subtitle")
+        subtitle.set_line_wrap(True)
+        subtitle.set_lines(2)
+        subtitle.set_ellipsize(Pango.EllipsizeMode.END)
+        subtitle.set_max_width_chars(46)
+        lbl.pack_start(subtitle, False, False, 0)
     label = Gtk.EventBox()
     label.add(lbl)
     spinner = Gtk.Spinner()
@@ -1024,11 +1423,13 @@ def _create_sbox(s, _device):
     failed = Gtk.Image.new_from_icon_name("dialog-warning", Gtk.IconSize.SMALL_TOOLBAR)
     failed.set_tooltip_text(_("Read/write operation failed."))
     sbox._failed = failed
-    change_icon = Gtk.Image.new_from_icon_name("changes-prevent", Gtk.IconSize.LARGE_TOOLBAR)
+    change_icon = Gtk.Image.new_from_icon_name("changes-prevent", Gtk.IconSize.MENU)
     sbox._change_icon = change_icon
     _change_icon(False, change_icon)
     change = Gtk.Button()
     change.set_relief(Gtk.ReliefStyle.NONE)
+    change.get_style_context().add_class("sf-lock")
+    change.set_valign(Gtk.Align.CENTER)
     change.add(change_icon)
     change.set_sensitive(True)
     change.connect(GtkSignal.CLICKED.value, _change_click, sbox)
@@ -1052,8 +1453,16 @@ def _create_sbox(s, _device):
         pass
     elif s.kind == settings.Kind.TOGGLE:
         control = ToggleControl(sbox)
+    elif s.name == "change-host" and s.kind == settings.Kind.CHOICE:
+        control = HostCardsControl(sbox)
+    elif s.kind == settings.Kind.RANGE and "duration" in s.name:
+        control = DurationControl(sbox)
     elif s.kind == settings.Kind.RANGE:
-        control = SliderControl(sbox)
+        control = RangeRowControl(sbox)
+    elif s.kind == settings.Kind.CHOICE and 1 < len(s.choices) <= 3 and _placement(s.name)[1] != "Details":
+        control = SegmentedChoiceControl(sbox)  # a few choices side by side, like Mode on Backlight
+    elif s.kind == settings.Kind.CHOICE and len(s.choices) < 50:
+        control = DropdownChoiceControl(sbox)
     elif s.kind == settings.Kind.CHOICE:
         control = _create_choice_control(sbox)
     elif s.kind == settings.Kind.MAP_CHOICE:
@@ -1087,7 +1496,7 @@ def _update_setting_item(sbox, value, is_online=True, sensitive=True, null_okay=
     name = sbox.setting.name
     can_function = not _gate_blocks(sbox.setting._device, name)
     if value is None and not null_okay:
-        sbox._control.set_sensitive(sensitive is True and can_function)
+        sbox._control.set_sensitive(can_function)
         _change_icon(sensitive, sbox._change_icon)
         sbox._failed.set_visible(is_online)
         return
@@ -1097,12 +1506,14 @@ def _update_setting_item(sbox, value, is_online=True, sensitive=True, null_okay=
         sbox._control.set_value(value)
     except TypeError as e:
         logger.warning("%s: error setting control value (%s): %s", sbox.setting.name, sbox.setting._device, repr(e))
-    sbox._control.set_sensitive(sensitive is True and can_function)
+    sbox._control.set_sensitive(can_function)
     _change_icon(sensitive, sbox._change_icon)
     # rgb_control / rgb_zone_* gate per-key; headset_led_control and the
     # headset-onboard-effect gate the per-zone row — re-evaluate on a change.
     if name in ("rgb_control", "headset_led_control", "headset-onboard-effect") or name.startswith("rgb_zone_"):
         _apply_rgb_gates(sbox.setting._device)
+    for callback in _listeners:
+        callback(sbox.setting)
 
 
 def _disable_listbox_highlight_bg(lb):
@@ -1112,24 +1523,165 @@ def _disable_listbox_highlight_bg(lb):
         child.override_background_color(Gtk.StateFlags.PRELIGHT, colour)
 
 
-# config panel
+# config panel: settings are sorted into pages (window tabs) and titled groups on each page
+PAGES = ("controls", "tuning", "device")
+
+# (page, group, words in the setting name that put it there), checked in order
+_PLACEMENT = (
+    ("controls", "Keyboard", ("fn-swap",)),
+    ("device", "Details", ("disable-keyboard-keys", "multiplatform")),
+    ("controls", "Button actions", ("reprogrammable-keys", "persistent-remappable-keys", "divert-keys", "remap")),
+    ("controls", "Gestures", ("gesture",)),
+    ("controls", "More buttons", ("divert", "gkeys", "m-key", "mr-key")),
+    ("tuning", "Backlight", ("backlight",)),
+    ("tuning", "Lighting", ("rgb", "led", "brightness")),
+    ("tuning", "Scroll wheel", ("hires", "scroll", "smart-shift", "wheel", "ratchet")),
+    ("tuning", "Thumb wheel", ("thumb",)),
+    ("tuning", "Pointer", ("pointer", "dpi", "speed", "report-rate", "sensitivity", "acceleration")),
+    ("tuning", "Crown and haptics", ("crown", "haptic", "force")),
+    ("tuning", "Sound", ("sidetone", "equalizer", "headset", "adc")),
+    ("device", "Easy-Switch", ("change-host",)),
+)
+_FALLBACK_GROUP = ("device", "Details")
+
 _box = None
+_pages = None
+_groups = {}  # (page, title) -> (group box, list box)
 _items = {}
+_listeners = []
+
+
+def _placement(name):
+    parts = re.split("[-_]", name)
+    for page, group, words in _PLACEMENT:
+        if any(w == name or w in parts or (len(w) > 3 and w in name) for w in words):
+            return page, group
+    return _FALLBACK_GROUP
+
+
+def _group_order(page, title):
+    order = [g for p, g, _w in _PLACEMENT if p == page]
+    if page == "device":
+        order = ["Easy-Switch", "Details"]
+    return order.index(title) if title in order else len(order)
+
+
+def _group(page, title):
+    if (page, title) not in _groups:
+        group = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        heading = Gtk.Label(label=_(title), xalign=0)
+        heading.get_style_context().add_class("sf-group-title")
+        top.pack_start(heading, False, False, 0)
+        group.pack_start(top, False, False, 0)
+        group._heading = heading
+        listbox = Gtk.ListBox()
+        listbox.set_selection_mode(Gtk.SelectionMode.NONE)
+        listbox.get_style_context().add_class("sf-plain" if title == "Easy-Switch" else "sf-boxed")
+        group.pack_start(listbox, False, False, 0)
+        group.show_all()
+        _groups[(page, title)] = (group, listbox)
+        box = _pages[page]
+        box.pack_start(group, False, False, 0)
+        group._title = title
+        siblings = sorted((g for (p, _t), (g, _lb) in _groups.items() if p == page), key=lambda g: _group_order(page, g._title))
+        for index, g in enumerate(siblings):
+            box.reorder_child(g, index)
+    return _groups[(page, title)]
+
+
+def _place(sbox):
+    page, title = _placement(sbox.setting.name)
+    _group_box, listbox = _group(page, title)
+    row = Gtk.ListBoxRow()
+    row.set_activatable(False)
+    row.set_selectable(False)
+    row.add(sbox)
+    row.show()
+    listbox.add(row)
+
+
+def _set_visible(sbox, visible):
+    sbox.set_visible(visible)
+    row = sbox.get_parent()
+    if row is not None:
+        row.set_visible(visible)
+
+
+_suppressed = set()  # (page, title) of groups the window shows another way
+
+
+def suppress_groups(page, titles):
+    for key in [k for k in _suppressed if k[0] == page]:
+        _suppressed.discard(key)
+    _suppressed.update((page, t) for t in titles)
+    _refresh_groups()
+
+
+def group_heading(page, title):
+    entry = _groups.get((page, title))
+    if entry is None or not entry[0].get_visible():
+        return None
+    return entry[0]._heading
+
+
+def group_list(page, title):
+    """The list box of a group, created if needed, for the window to add its own rows to."""
+    return _group(page, title)[1]
+
+
+def _refresh_groups():
+    for key, (group, listbox) in _groups.items():
+        group.set_visible(key not in _suppressed and any(row.get_visible() for row in listbox.get_children()))
+
+
+def page_has_content(page):
+    return any(g.get_visible() for (p, _t), (g, _lb) in _groups.items() if p == page)
+
+
+def group_has_content(page, title):
+    entry = _groups.get((page, title))
+    return bool(entry and entry[0].get_visible())
+
+
+def on_setting_updated(callback):
+    """callback(setting) runs after a setting's value is read or written."""
+    _listeners.append(callback)
+
+
+def unlock_setting(device, name):
+    """For changes made in the window outside a setting's row, such as the button popovers."""
+    device_path = device.receiver.path if device.receiver else device.path
+    sbox = _items.get((device_path, device.number, name))
+    if sbox is not None:
+        _unlock(sbox)
+
+
+def known_devices():
+    """Devices whose settings have been shown in the window."""
+    devices = []
+    for sbox in _items.values():
+        device = sbox.setting._device
+        if device not in devices:
+            devices.append(device)
+    return devices
+
+
+def find_setting(device, name):
+    return next((s for s in device.settings if s.name == name), None) if device else None
 
 
 def create():
-    global _box
+    """Returns a dict of page name -> box holding that page's groups of settings."""
+    global _box, _pages
     assert _box is None
-    _box = Gtk.VBox(homogeneous=False, spacing=4)
+    _box = Gtk.VBox(homogeneous=False, spacing=4)  # holds no widgets, only remembers the last device
     _box._last_device = None
-
-    config_scroll = Gtk.ScrolledWindow()
-    config_scroll.add(_box)
-    config_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-    config_scroll.set_shadow_type(Gtk.ShadowType.NONE)  # was IN
-    config_scroll.set_size_request(0, 350)  # ask for enough vertical space for about eight settings
-
-    return config_scroll
+    _pages = {}
+    for page in PAGES:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=24)
+        _pages[page] = box
+    return _pages
 
 
 def update(device, is_online=None):
@@ -1138,16 +1690,11 @@ def update(device, is_online=None):
     device_id = (device.receiver.path if device.receiver else device.path, device.number)
     if is_online is None:
         is_online = bool(device.online)
-
-    # if the device changed since last update, clear the box first
-    if device_id != _box._last_device:
-        _box.set_visible(False)
-        _box._last_device = device_id
+    _box._last_device = device_id
 
     # hide controls belonging to other devices
     for k, sbox in _items.items():
-        sbox = _items[k]
-        sbox.set_visible(k[0:2] == device_id)
+        _set_visible(sbox, k[0:2] == device_id)
 
     for s in device.settings:
         k = (device_id[0], device_id[1], s.name)
@@ -1159,12 +1706,13 @@ def update(device, is_online=None):
             if sbox is None:
                 continue
             _items[k] = sbox
-            _box.pack_start(sbox, False, False, 0)
+            _place(sbox)
+        _set_visible(sbox, True)
         sensitive = device.persister.get_sensitivity(s.name) if device.persister else True
         _read_async(s, False, sbox, is_online, sensitive)
 
     _apply_rgb_gates(device)
-    _box.set_visible(True)
+    _refresh_groups()
 
 
 def clean(device):
@@ -1175,13 +1723,18 @@ def clean(device):
     device_id = (device.receiver.path if device.receiver else device.path, device.number)
     for k in list(_items.keys()):
         if k[0:2] == device_id:
-            _box.remove(_items[k])
+            row = _items[k].get_parent()
+            if row is not None and row.get_parent() is not None:
+                row.get_parent().remove(row)
             del _items[k]
+    _refresh_groups()
 
 
 def destroy():
-    global _box
+    global _box, _pages
     _box = None
+    _pages = None
+    _groups.clear()
     _items.clear()
 
 

@@ -1,0 +1,521 @@
+/* Redesigned Solaar window, matching the "Solaar Redesign" Figma file.
+   Colour tokens (@sf_*) are defined in style.py for dark and light. */
+
+/* Window: rounded on all four corners */
+window.sf-window.csd,
+window.sf-window.csd decoration {
+  border-radius: 12px;
+}
+window.sf-window.csd decoration {
+  box-shadow: 0 8px 28px alpha(black, 0.35), 0 0 0 1px alpha(black, 0.25);
+}
+window.sf-window.maximized decoration,
+window.sf-window.tiled decoration,
+window.sf-window.maximized,
+window.sf-window.tiled { border-radius: 0; }
+window.sf-window {
+  background-color: @sf_window;
+  color: @sf_fg;
+  font-size: 14px;
+}
+/* the main column paints the stage colour once, with the window's rounded corner;
+   pages inside it are transparent so none of them can square the corner off */
+window.sf-window .sf-main { background-color: @sf_stage; color: @sf_fg; }
+window.sf-window.csd > .sf-body .sf-sidebar { border-bottom-left-radius: 12px; }
+window.sf-window.csd > .sf-body .sf-statusbar,
+window.sf-window.csd > .sf-body .sf-main { border-bottom-right-radius: 12px; }
+window.sf-window.maximized > .sf-body .sf-sidebar,
+window.sf-window.tiled > .sf-body .sf-sidebar { border-bottom-left-radius: 0; }
+window.sf-window.maximized > .sf-body .sf-statusbar,
+window.sf-window.tiled > .sf-body .sf-statusbar { border-bottom-right-radius: 0; }
+
+/* Header bars, 56px: one over the sidebar, one over the main area */
+headerbar.sf-sidebar-header,
+headerbar.sf-main-header {
+  min-height: 56px;
+  padding: 0 12px 0 16px;
+  box-shadow: none;
+  border: none;
+}
+headerbar.sf-sidebar-header {
+  background: @sf_sidebar;
+  border-top-left-radius: 12px;
+  border-right: 1px solid @sf_border;
+}
+headerbar.sf-main-header {
+  background: @sf_header;
+  border-top-right-radius: 12px;
+  border-bottom: 1px solid @sf_border;
+  padding-left: 20px;
+}
+window.sf-window.maximized headerbar,
+window.sf-window.tiled headerbar { border-radius: 0; }
+.sf-app-title { font-weight: 600; font-size: 14px; }
+.sf-page-title { font-weight: 600; font-size: 17px; }
+.sf-titlebar-separator { background: @sf_border; min-width: 1px; }
+
+headerbar button.titlebutton.close {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  border-radius: 12px;
+  background: @sf_card_hover;
+  border: none;
+  box-shadow: none;
+}
+headerbar button.sf-icon-button {
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0;
+  border-radius: 6px;
+  background: none;
+  border: none;
+  box-shadow: none;
+}
+headerbar button.sf-icon-button:hover { background: @sf_card_hover; }
+
+/* Tab switcher: a 3px tray with 6px-rounded tabs */
+stackswitcher.sf-tabs {
+  background: @sf_window;
+  border-radius: 9px;
+  padding: 3px;
+}
+stackswitcher.sf-tabs button {
+  background: none;
+  border: none;
+  box-shadow: none;
+  border-radius: 6px;
+  padding: 6px 14px;
+  margin: 0;
+  min-height: 0;
+  min-width: 0;
+  color: @sf_dim;
+  font-weight: 600;
+  font-size: 14px;
+  text-shadow: none;
+  -gtk-icon-shadow: none;
+}
+stackswitcher.sf-tabs button:hover { color: @sf_fg; }
+stackswitcher.sf-tabs button:checked {
+  background: @sf_card_hover;
+  color: @sf_fg;
+}
+
+/* Status badge in the header */
+.sf-pill {
+  border: 1px solid @sf_border;
+  border-radius: 13px;
+  padding: 4px 12px 4px 10px;
+  color: @sf_dim;
+  font-size: 12px;
+}
+.sf-dot { border-radius: 4px; min-width: 7px; min-height: 7px; }
+.sf-dot.online { background: @sf_success; }
+.sf-dot.offline { background: @sf_faint; }
+
+/* Sidebar, 248px with 16px gutters */
+.sf-sidebar {
+  background: @sf_sidebar;
+  border-right: 1px solid @sf_border;
+  padding: 0 16px 16px 16px;
+}
+.sf-sidebar-caption {
+  color: @sf_dim;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 8px 10px 6px 10px;
+}
+list.sf-sidebar-list { background: transparent; }
+list.sf-sidebar-list row {
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin-bottom: 4px;
+  outline: none;
+}
+list.sf-sidebar-list row:hover { background: alpha(@sf_card_hover, 0.6); }
+list.sf-sidebar-list row:selected {
+  background: @sf_card_hover;
+  color: @sf_fg;
+}
+.sf-device-icon {
+  background: @sf_card;
+  border-radius: 8px;
+  min-width: 32px;
+  min-height: 32px;
+  color: @sf_dim;
+}
+list.sf-sidebar-list row:selected .sf-device-icon {
+  background: @sf_accent_soft;
+  color: @sf_accent;
+}
+.sf-row-name { font-weight: 600; font-size: 14px; }
+.sf-row-detail, .sf-caption { color: @sf_dim; font-size: 12px; }
+.sf-faint { color: @sf_faint; }
+.sf-offline { opacity: 0.55; }
+
+button.sf-sidebar-action {
+  background: none;
+  border: none;
+  box-shadow: none;
+  border-radius: 8px;
+  padding: 10px;
+  margin-top: 2px;
+}
+button.sf-sidebar-action:hover { background: alpha(@sf_card_hover, 0.6); }
+button.sf-sidebar-action image { color: @sf_dim; }
+
+/* Main area */
+.sf-stage, .sf-stage > viewport { background: transparent; }
+.sf-empty-title { font-size: 20px; font-weight: 700; }
+.sf-empty-icon {
+  background: @sf_card;
+  border-radius: 60px;
+  padding: 28px;
+  color: @sf_dim;
+}
+
+.sf-statusbar {
+  border-top: 1px solid @sf_border;
+  padding: 0 20px;
+  min-height: 35px;
+  color: @sf_dim;
+  font-size: 12px;
+  background: @sf_window;
+}
+.sf-statusbar image { color: @sf_dim; }
+
+/* Buttons */
+button.sf-suggested {
+  background: @sf_accent_bg;
+  color: #ffffff;
+  border: none;
+  box-shadow: none;
+  border-radius: 18px;
+  padding: 7px 20px;
+  font-weight: 600;
+  text-shadow: none;
+}
+button.sf-pill-button {
+  background: @sf_card_hover;
+  color: @sf_fg;
+  border: none;
+  box-shadow: none;
+  border-radius: 18px;
+  padding: 7px 20px;
+  font-weight: 600;
+  text-shadow: none;
+}
+
+/* Groups of settings: a title over a rounded list */
+.sf-group-title { font-weight: 600; font-size: 14px; margin-bottom: 8px; }
+list.sf-boxed {
+  background: @sf_card;
+  border: 1px solid @sf_border;
+  border-radius: 12px;
+}
+list.sf-boxed > row {
+  padding: 12px 14px;
+  border-top: 1px solid @sf_border;
+  background: transparent;
+  outline: none;
+}
+list.sf-boxed > row:first-child { border-top: none; border-top-left-radius: 12px; border-top-right-radius: 12px; }
+list.sf-boxed > row:last-child { border-bottom-left-radius: 12px; border-bottom-right-radius: 12px; }
+list.sf-boxed > row:hover,
+list.sf-boxed > row:selected { background: transparent; color: @sf_fg; }
+list.sf-boxed.sf-choices > row { padding: 9px 12px; }
+list.sf-boxed.sf-choices > row:hover { background: @sf_card_hover; }
+.sf-setting-title { color: @sf_fg; font-size: 14px; }
+.sf-setting-subtitle { color: @sf_dim; font-size: 12px; }
+.sf-setting-value { color: @sf_accent; font-weight: 600; }
+button.sf-lock { background: none; border: none; box-shadow: none; padding: 2px; min-height: 0; min-width: 0; }
+button.sf-lock image { color: @sf_faint; }
+
+/* Controls inside rows */
+.sf-segmented {
+  background: @sf_window;
+  border-radius: 9px;
+  padding: 3px;
+}
+.sf-segmented button {
+  background: none;
+  border: none;
+  box-shadow: none;
+  border-radius: 6px;
+  padding: 6px 14px;
+  min-height: 0;
+  color: @sf_dim;
+  font-weight: 600;
+  text-shadow: none;
+}
+.sf-segmented button:hover { color: @sf_fg; }
+.sf-segmented button:checked { background: @sf_card_hover; color: @sf_fg; }
+
+button.sf-dropdown,
+list.sf-boxed combobox button.combo {
+  background: @sf_card_hover;
+  border: none;
+  box-shadow: none;
+  border-radius: 6px;
+  padding: 6px 10px 6px 12px;
+  min-height: 0;
+  color: @sf_fg;
+  text-shadow: none;
+}
+button.sf-dropdown image,
+list.sf-boxed combobox button.combo arrow { color: @sf_dim; }
+
+list.sf-boxed scale { padding: 0 10px; margin: 0 -10px; }
+list.sf-boxed scale trough { background: @sf_border_strong; min-height: 4px; border: none; border-radius: 2px; }
+list.sf-boxed scale highlight { background: @sf_accent_bg; border: none; border-radius: 2px; }
+list.sf-boxed scale slider {
+  background: #ffffff;
+  border: none;
+  min-width: 20px;
+  min-height: 20px;
+  margin: -8px;
+  box-shadow: 0 1px 3px alpha(black, 0.3);
+}
+
+/* Device pages */
+.sf-numeric { font-size: 32px; font-weight: 700; }
+.sf-badge {
+  border-radius: 12px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+.sf-badge.good { background: alpha(@sf_success, 0.16); color: @sf_success; font-weight: 600; }
+.sf-badge.low { background: alpha(@sf_warning, 0.16); color: @sf_warning; font-weight: 600; }
+.sf-badge.critical { background: alpha(@sf_danger, 0.16); color: @sf_danger; font-weight: 600; }
+.sf-badge.neutral { background: @sf_card_hover; color: @sf_dim; }
+.sf-badge.neutral image { color: @sf_dim; }
+.sf-badge.good .sf-dot { background: @sf_success; }
+.sf-badge.low .sf-dot { background: @sf_warning; }
+.sf-badge.critical .sf-dot { background: @sf_danger; }
+
+levelbar.sf-battery trough { background: @sf_border_strong; border: none; border-radius: 4px; min-height: 8px; padding: 0; }
+levelbar.sf-battery block { border: none; border-radius: 4px; min-height: 8px; }
+levelbar.sf-battery block.filled { background: @sf_success; }
+levelbar.sf-battery.low block.filled { background: @sf_warning; }
+levelbar.sf-battery.critical block.filled { background: @sf_danger; }
+levelbar.sf-battery block.empty { background: transparent; }
+
+.sf-card {
+  background: @sf_card;
+  border: 1px solid @sf_border;
+  border-radius: 12px;
+}
+.sf-battery-card { padding: 16px; }
+.sf-detail-key { color: @sf_fg; }
+.sf-detail-value { color: @sf_dim; }
+button.sf-reveal { background: none; border: none; box-shadow: none; padding: 0; min-height: 0; color: @sf_dim; }
+button.sf-reveal:hover label { color: @sf_fg; }
+
+list.sf-plain, list.sf-plain > row { background: transparent; border: none; padding: 0; outline: none; }
+list.sf-plain > row:hover { background: transparent; }
+
+/* Easy-Switch host cards */
+button.sf-host {
+  background: @sf_card;
+  border: 1px solid @sf_border;
+  border-radius: 12px;
+  box-shadow: none;
+  padding: 12px;
+  text-shadow: none;
+}
+button.sf-host:hover { background: @sf_card_hover; }
+button.sf-host.current { background: @sf_accent_soft; border-color: @sf_accent; }
+.sf-host-number {
+  background: @sf_card_hover;
+  color: @sf_dim;
+  border-radius: 5px;
+  padding: 2px 7px;
+  font-size: 12px;
+  font-weight: 600;
+}
+button.sf-host.current .sf-host-number { background: @sf_accent_bg; color: #ffffff; }
+.sf-host-name { font-weight: 600; color: @sf_dim; }
+button.sf-host.current .sf-host-name { color: @sf_fg; }
+.sf-host-state { font-size: 12px; color: @sf_faint; }
+button.sf-host.current .sf-host-state { color: @sf_accent; }
+
+/* Callouts around the device image: 168px wide, 10px corners */
+button.sf-callout {
+  background: @sf_card;
+  border: 1px solid @sf_border;
+  border-radius: 10px;
+  box-shadow: none;
+  padding: 8px 10px 8px 12px;
+  color: @sf_fg;
+  text-shadow: none;
+}
+button.sf-callout:hover { background: @sf_card_hover; }
+button.sf-callout .sf-callout-label { color: @sf_dim; font-size: 12px; }
+button.sf-callout .sf-callout-value { font-weight: 600; font-size: 14px; }
+button.sf-callout image { color: @sf_faint; }
+button.sf-callout.selected {
+  background: @sf_accent_bg;
+  border-color: @sf_accent_bg;
+  color: #ffffff;
+}
+button.sf-callout.selected .sf-callout-label { color: alpha(#ffffff, 0.8); }
+button.sf-callout.selected image { color: #ffffff; }
+button.sf-callout.fixed .sf-callout-value { color: @sf_dim; }
+button.sf-callout:disabled { opacity: 1; }
+button.sf-callout:disabled .sf-callout-label { color: @sf_dim; }
+
+.sf-hint { color: @sf_faint; font-size: 12px; }
+
+popover.sf-popover {
+  background: @sf_popover;
+  border: 1px solid @sf_border;
+  border-radius: 12px;
+  padding: 16px;
+}
+popover.sf-popover list.sf-boxed { background: @sf_popover; }
+.sf-popover-title { font-weight: 600; font-size: 17px; }
+
+/* Switches as in the design: 40×22 track, 16px white knob */
+window.sf-window switch {
+  background: @sf_border_strong;
+  border: none;
+  border-radius: 11px;
+  min-width: 40px;
+  min-height: 22px;
+  padding: 0;
+  box-shadow: none;
+  color: transparent;
+  font-size: 0;
+}
+window.sf-window switch:checked { background: @sf_accent_bg; }
+window.sf-window switch slider {
+  background: #ffffff;
+  border: none;
+  border-radius: 9px;
+  min-width: 16px;
+  min-height: 16px;
+  margin: 3px;
+  box-shadow: 0 1px 2px alpha(black, 0.25);
+}
+window.sf-window switch:disabled { opacity: 0.45; }
+
+/* Dropdown lists and header menus: the same panel as the button popover */
+popover.sf-popover.sf-menu { padding: 6px; }
+popover.sf-menu list.sf-choices { background: transparent; }
+popover.sf-menu list.sf-choices > row {
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: transparent;
+  min-width: 140px;
+  outline: none;
+}
+popover.sf-menu list.sf-choices > row:hover { background: @sf_card_hover; }
+popover.sf-menu list.sf-choices > row.current { color: @sf_accent; font-weight: 600; }
+popover.sf-menu list.sf-choices > row image { color: @sf_accent; }
+popover.sf-menu modelbutton {
+  padding: 8px 12px;
+  border-radius: 6px;
+  min-height: 0;
+  min-width: 160px;
+  color: @sf_fg;
+}
+popover.sf-menu modelbutton:hover { background: @sf_card_hover; }
+popover.sf-menu modelbutton:disabled { color: @sf_faint; }
+popover.sf-menu separator { background: @sf_border; margin: 4px 6px; min-height: 1px; }
+
+/* Rules page */
+button.sf-sidebar-action.selected { background: @sf_card_hover; }
+entry.sf-search {
+  background: @sf_card;
+  border: 1px solid @sf_border;
+  border-radius: 8px;
+  box-shadow: none;
+  padding: 6px 10px;
+  min-height: 24px;
+  color: @sf_fg;
+}
+entry.sf-search image { color: @sf_faint; }
+.sf-rule {
+  background: @sf_card;
+  border: 1px solid @sf_border;
+  border-radius: 12px;
+  padding: 12px 10px 12px 14px;
+}
+.sf-rule.problem { border-color: @sf_warning; }
+.sf-rule.editing { border-color: @sf_accent; padding-bottom: 14px; padding-right: 14px; }
+.sf-rule-icon {
+  background: @sf_card_hover;
+  border-radius: 8px;
+  min-width: 32px;
+  min-height: 32px;
+  color: @sf_dim;
+}
+.sf-rule .sf-caption { color: @sf_dim; font-size: 12px; }
+.sf-chip {
+  background: @sf_card_hover;
+  border-radius: 6px;
+  padding: 4px 8px;
+  color: @sf_fg;
+}
+.sf-key {
+  background: @sf_window;
+  border: 1px solid @sf_border_strong;
+  border-bottom-width: 2px;
+  border-radius: 6px;
+  padding: 3px 8px;
+  font-family: monospace;
+  font-size: 12px;
+  color: @sf_fg;
+}
+.sf-cmd {
+  background: @sf_window;
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-family: monospace;
+  font-size: 12px;
+  color: @sf_dim;
+}
+.sf-problem { color: @sf_warning; font-size: 12px; }
+.sf-panel-title { color: @sf_dim; font-size: 12px; font-weight: 600; }
+list.sf-boxed.sf-inset { background: @sf_window; border-radius: 10px; }
+list.sf-boxed.sf-inset > row { padding: 9px 10px 9px 12px; }
+entry.sf-entry {
+  background: @sf_card_hover;
+  border: none;
+  border-radius: 6px;
+  box-shadow: none;
+  padding: 4px 10px;
+  min-height: 24px;
+  color: @sf_fg;
+  font-family: monospace;
+  font-size: 12px;
+}
+button.sf-flat {
+  background: none;
+  border: none;
+  box-shadow: none;
+  padding: 7px 12px;
+  border-radius: 6px;
+  font-weight: 600;
+  color: @sf_fg;
+  text-shadow: none;
+}
+button.sf-flat:hover { background: @sf_card_hover; }
+button.sf-flat:disabled { color: @sf_faint; }
+button.sf-danger-flat {
+  background: none;
+  border: none;
+  box-shadow: none;
+  padding: 7px 12px;
+  border-radius: 6px;
+  font-weight: 600;
+  color: @sf_danger;
+  text-shadow: none;
+}
+button.sf-danger-flat:hover { background: alpha(@sf_danger, 0.12); }
+button.sf-pill-button.small { padding: 4px 12px; }
+button.sf-suggested.small { padding: 6px 16px; border-radius: 6px; }
+button.sf-suggested:disabled { background: alpha(@sf_accent_bg, 0.45); color: alpha(#ffffff, 0.7); }
+.sf-rule .sf-segmented button { padding: 4px 9px; font-size: 13px; }
+.sf-rule button.sf-dropdown { padding: 4px 8px 4px 10px; }
+.sf-rule list.sf-boxed.sf-inset > row { padding: 8px 8px 8px 12px; }

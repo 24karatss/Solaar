@@ -46,11 +46,6 @@ class GtkSignal(Enum):
     SCROLL_EVENT = "scroll-event"
 
 
-def _open_rules(*_args):
-    window.popup()
-    window._open_rules()
-
-
 def _create_menu(quit_handler):
     # per-device menu entries will be generated as-needed
     menu = Gtk.Menu()
@@ -60,9 +55,6 @@ def _create_menu(quit_handler):
     menu.append(no_receiver)
     menu.append(Gtk.SeparatorMenuItem.new())
 
-    menu.append(action.make_image_menu_item(_("Open %s") % NAME, None, lambda _item: window.popup()))
-    menu.append(action.make_image_menu_item(_("Rules"), None, _open_rules))
-    menu.append(Gtk.SeparatorMenuItem.new())
     menu.append(action.make_image_menu_item(_("Quit %s") % NAME, None, quit_handler))
 
     menu.show_all()

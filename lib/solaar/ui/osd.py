@@ -238,11 +238,34 @@ def _poll_capslock():
     return True
 
 
+# HID++ 0x1982 (BACKLIGHT2) event 0 status codes that represent automatic
+# hardware adjustments rather than user backlight key presses:
+#   0x01 = critical battery forced off
+#   0x02 / 0x03 = ambient light / proximity sensor (Automatic mode)
+_BACKLIGHT_SUPPRESSED_STATUSES = frozenset({0x01, 0x02, 0x03})
+
+
+def _show_backlight_once(device, level):
+    """One-shot GLib.idle_add wrapper — MUST return GLib.SOURCE_REMOVE (False)."""
+    show_backlight(device, level)
+    return GLib.SOURCE_REMOVE
+
+
+def _prewarm_helper_once():
+    """One-shot GLib.idle_add wrapper — MUST return GLib.SOURCE_REMOVE (False)."""
+    _ensure_helper()
+    return GLib.SOURCE_REMOVE
+
+
 def on_setting_changed(device, setting_class, values):
     """Hook for hardware-originated setting_changed events (e.g. keyboard backlight keys)."""
     name = getattr(setting_class, "name", None)
     if name == "backlight_level" and values:
-        GLib.idle_add(show_backlight, device, values[-1])
+        info = getattr(device, "_last_backlight_info", None)
+        status = info[2] if isinstance(info, tuple) and len(info) >= 3 else None
+        if status in _BACKLIGHT_SUPPRESSED_STATUSES:
+            return
+        GLib.idle_add(_show_backlight_once, device, values[-1])
 
 
 def init():
@@ -256,7 +279,7 @@ def init():
     _caps_timer = GLib.timeout_add(_CAPS_POLL_MS, _poll_capslock)
     # Pre-warm the tiny popup helper in idle time so the first key press shows instantly
     if os.environ.get("DISPLAY"):
-        GLib.idle_add(lambda: (_ensure_helper(), False)[1])
+        GLib.idle_add(_prewarm_helper_once)
 
 
 def uninit():

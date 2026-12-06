@@ -357,7 +357,10 @@ def _process_feature_notification(device: Device, notification: HIDPPNotificatio
 
     elif feature == SupportedFeature.BACKLIGHT2:
         if notification.address == 0x00:
+            nb_levels = notification.data[0] if len(notification.data) > 0 else None
             level = struct.unpack("!B", notification.data[1:2])[0]
+            status = notification.data[2] if len(notification.data) > 2 else None
+            device._last_backlight_info = (nb_levels, level, status)
             if device.setting_callback:
                 device.setting_callback(device, settings_templates.Backlight2Level, [level])
 

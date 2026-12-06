@@ -233,6 +233,34 @@ class TestOSD(unittest.TestCase):
             self.assertAlmostEqual(kwargs["level"], 4 / 7, places=4)
             self.assertTrue(kwargs["active"])
 
+    def test_backlight_on_setting_changed_is_oneshot_and_filters_auto_als(self):
+        from gi.repository import GLib
+
+        setting_cls = SimpleNamespace(name="backlight_level")
+        dev = SimpleNamespace(settings=[SimpleNamespace(name="backlight_level", range=(0, 7))])
+
+        # Automatic ALS / proximity / low-battery status codes must NOT pop up the OSD
+        for auto_status in (0x01, 0x02, 0x03):
+            dev._last_backlight_info = (8, 3, auto_status)
+            with mock.patch.object(osd.GLib, "idle_add") as idle_mock:
+                osd.on_setting_changed(dev, setting_cls, [3])
+                idle_mock.assert_not_called()
+
+        # Manual F4/F5 key press (0x04), user off (0x00), software (0x05), or missing status MUST show once
+        for manual_status in (0x00, 0x04, 0x05, None):
+            dev._last_backlight_info = (8, 5, manual_status) if manual_status is not None else None
+            scheduled = []
+            with mock.patch.object(osd.GLib, "idle_add", side_effect=lambda fn, *a: scheduled.append((fn, a))):
+                osd.on_setting_changed(dev, setting_cls, [5])
+            self.assertEqual(len(scheduled), 1)
+            fn, args = scheduled[0]
+            with mock.patch.object(osd, "show", return_value=True) as show_mock:
+                ret = fn(*args)
+                show_mock.assert_called_once()
+                # CRITICAL: GLib.idle_add callback MUST return False (GLib.SOURCE_REMOVE) so it never loops
+                self.assertFalse(ret)
+                self.assertEqual(ret, GLib.SOURCE_REMOVE)
+
     def test_capslock_read_and_poll_transitions(self):
         with tempfile.TemporaryDirectory() as tmp:
             led = os.path.join(tmp, "brightness")

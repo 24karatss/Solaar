@@ -224,13 +224,14 @@ class TestOSD(unittest.TestCase):
         dev = SimpleNamespace(settings=[SimpleNamespace(name="backlight_level", range=(0, 7))])
         with mock.patch.object(osd, "show", return_value=True) as mocked:
             osd.show_backlight(dev, 0)
-            mocked.assert_called_with("keyboard-brightness-symbolic", "Backlight Off", level=0.0)
+            mocked.assert_called_with("keyboard-brightness-symbolic", "Off", level=0.0, active=False)
             osd.show_backlight(dev, 7)
-            mocked.assert_called_with("keyboard-brightness-symbolic", "Backlight · Level 7", level=1.0)
+            mocked.assert_called_with("keyboard-brightness-symbolic", "Level 7", level=1.0, active=True)
             osd.show_backlight(dev, 4)
             args, kwargs = mocked.call_args
-            self.assertEqual(args, ("keyboard-brightness-symbolic", "Backlight · Level 4"))
+            self.assertEqual(args, ("keyboard-brightness-symbolic", "Level 4"))
             self.assertAlmostEqual(kwargs["level"], 4 / 7, places=4)
+            self.assertTrue(kwargs["active"])
 
     def test_capslock_read_and_poll_transitions(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -265,15 +266,40 @@ class TestGestureReliability(unittest.TestCase):
         g = settings_templates.MouseGesturesXY.__new__(settings_templates.MouseGesturesXY)
         g.initialize_data()
         g.data = [208]
-        # Small ~3mm thumb-button push nudge (dx=1.5, dy=0.8 -> hypot=1.7 < 2.2) stays a clean click
-        g.dx, g.dy = 1.5, 0.8
+        # Side thumb-button push nudge (~7mm: dx=4.0, dy=2.0 -> hypot=4.47 < 5.5) stays a clean click
+        g.dx, g.dy = 4.0, 2.0
         g.push_mouse_event()
         self.assertEqual(g.data, [208])
 
-        # Intentional downward swipe (dy=8.0) pushes a movement event
-        g.dx, g.dy = 1.0, 8.0
+        # Intentional downward swipe (dy=12.0) pushes a movement event
+        g.dx, g.dy = 1.0, 12.0
         g.push_mouse_event()
-        self.assertEqual(g.data, [208, 0, 1, 8])
+        self.assertEqual(g.data, [208, 0, 1, 12])
+
+    def test_quick_click_wobble_stays_click_on_release(self):
+        from logitech_receiver import diversion
+        from logitech_receiver import settings_templates
+
+        g = settings_templates.MouseGesturesXY.__new__(settings_templates.MouseGesturesXY)
+        g.device = SimpleNamespace()
+        g.fsmState = settings_templates.State.IDLE
+        g.press_action(SimpleNamespace(key=208))
+        # Rapid click (<200ms) with ~1.2cm wobble (dx=6.5, dy=2.5 -> hypot=6.96 < 9.0)
+        g.dx, g.dy = 6.5, 2.5
+        with mock.patch.object(diversion, "process_notification") as mocked:
+            g.release_action()
+            self.assertEqual(g.data, [208])
+            mocked.assert_called_once()
+
+    def test_solo_super_click_prefers_gnome_overview_toggle(self):
+        from logitech_receiver import diversion
+
+        kp = diversion.KeyPress(["Super_L", "click"])
+        with mock.patch.object(diversion, "_toggle_gnome_overview", return_value=True) as toggled:
+            with mock.patch.object(diversion, "simulate_key") as sim:
+                kp.evaluate(None, None, None, None)
+                toggled.assert_called_once()
+                sim.assert_not_called()
 
     def test_xy_direction_forgiving_cardinal_cone(self):
         from logitech_receiver import diversion

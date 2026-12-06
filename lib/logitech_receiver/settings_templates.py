@@ -908,6 +908,7 @@ class MouseGesturesXY(settings.RawXYProcessing):
         self.dx = 0.0
         self.dy = 0.0
         self.lastEv = None
+        self.press_time = 0.0
         self.data = []
 
     def press_action(self, key):
@@ -915,10 +916,21 @@ class MouseGesturesXY(settings.RawXYProcessing):
         if self.fsmState == State.IDLE:
             self.fsmState = State.PRESSED
             self.initialize_data()
+            self.press_time = time()
             self.data = [key.key]
 
     def release_action(self):
         if self.fsmState == State.PRESSED:
+            # Brief tap on a side thumb button naturally nudges the mouse slightly;
+            # keep quick taps (<200ms) with small wobble (<1.5cm) as plain clicks.
+            if (
+                len(self.data) == 1
+                and self.press_time > 0.0
+                and (time() - self.press_time) < self._QUICK_CLICK_SECS
+                and math.hypot(self.dx, self.dy) < self._QUICK_CLICK_DEADZONE
+            ):
+                self.dx = 0.0
+                self.dy = 0.0
             # emit mouse gesture notification
             self.push_mouse_event()
             if logger.isEnabledFor(logging.INFO):
@@ -951,10 +963,12 @@ class MouseGesturesXY(settings.RawXYProcessing):
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug("mouse gesture key event %d %s", key, self.data)
 
-    # Minimum Euclidean displacement (~4.5 mm at 5 units/cm) before a thumb press
-    # counts as a directional swipe rather than a plain click. Prevents small
-    # side-button push nudges from turning clicks into unmatched micro-swipes.
-    _GESTURE_DEADZONE = 2.2
+    # Minimum Euclidean displacement (~1 cm at ~5.5 units/cm) before a thumb hold
+    # counts as a directional swipe rather than a plain click, plus extra wobble
+    # tolerance for rapid single clicks (<200 ms, ~1.5 cm).
+    _GESTURE_DEADZONE = 5.5
+    _QUICK_CLICK_SECS = 0.20
+    _QUICK_CLICK_DEADZONE = 9.0
 
     def push_mouse_event(self):
         if math.hypot(self.dx, self.dy) < self._GESTURE_DEADZONE:

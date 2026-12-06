@@ -208,6 +208,8 @@ def gnome_dbus_interface_setup():
 
 def xkb_setup():
     global X11Lib, Xkbdisplay
+    if wayland:
+        return False
     if Xkbdisplay is not None:
         return Xkbdisplay
     try:  # set up to get keyboard state using ctypes interface to libx11
@@ -255,12 +257,17 @@ else:
     devicecap = {}
 
 
-def setup_uinput():
+def setup_uinput(settle=False):
     global udevice
     if udevice is not None:
         return udevice
+    if not evdev:
+        return False
     try:
         udevice = evdev.uinput.UInput(events=devicecap, name="solaar-keyboard")
+        if settle:
+            # Give udev/libinput/Wayland compositor time to open the brand-new virtual keyboard
+            time.sleep(0.25)
         if logger.isEnabledFor(logging.INFO):
             logger.info("uinput device set up")
         return True
@@ -321,7 +328,7 @@ def xy_direction(_x, _y):
 
 def simulate_uinput(what, code, arg):
     global udevice
-    if setup_uinput():
+    if setup_uinput(settle=True):
         try:
             udevice.write(what, code, arg)
             udevice.syn()
@@ -1099,6 +1106,82 @@ class Action(RuleComponent):
         return None
 
 
+_keycode_cache: Dict[Tuple[int, int], Tuple[int | None, int | None]] = {}
+if gkeymap is not None:
+    try:
+        gkeymap.connect("keys-changed", lambda *_a: _keycode_cache.clear())
+    except Exception:
+        pass
+
+_gnome_shell_props = None
+_gnome_overlay_uses_super = None
+
+
+def _toggle_gnome_overview() -> bool:
+    """Toggle GNOME Shell's Overview directly via D-Bus for solo Super_L clicks on Wayland.
+
+    Mutter's uinput overlay-key handler can cancel synthetic Super_L releases when
+    pointer motion or grabs coincide with a mouse-button release; toggling
+    org.gnome.Shell.OverviewActive directly is deterministic and instantaneous.
+    """
+    global _gnome_shell_props, _gnome_overlay_uses_super
+    if not wayland:
+        return False
+    try:
+        from gi.repository import Gio
+
+        if _gnome_overlay_uses_super is None:
+            try:
+                source = Gio.SettingsSchemaSource.get_default()
+                schema = source.lookup("org.gnome.mutter", True) if source else None
+                if schema is not None:
+                    key = Gio.Settings.new_full(schema, None, None).get_string("overlay-key")
+                    _gnome_overlay_uses_super = key in ("Super", "Super_L", "Super_R")
+                else:
+                    _gnome_overlay_uses_super = False
+            except Exception:
+                _gnome_overlay_uses_super = False
+        if not _gnome_overlay_uses_super:
+            return False
+
+        if _gnome_shell_props is None:
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            proxy = Gio.DBusProxy.new_sync(
+                bus,
+                Gio.DBusProxyFlags.DO_NOT_LOAD_PROPERTIES | Gio.DBusProxyFlags.DO_NOT_CONNECT_SIGNALS,
+                None,
+                "org.gnome.Shell",
+                "/org/gnome/Shell",
+                "org.freedesktop.DBus.Properties",
+                None,
+            )
+            if proxy.get_name_owner() is None:
+                return False
+            _gnome_shell_props = proxy
+
+        active = bool(
+            _gnome_shell_props.call_sync(
+                "Get",
+                GLib.Variant("(ss)", ("org.gnome.Shell", "OverviewActive")),
+                Gio.DBusCallFlags.NO_AUTO_START,
+                500,
+                None,
+            )[0]
+        )
+        _gnome_shell_props.call_sync(
+            "Set",
+            GLib.Variant("(ssv)", ("org.gnome.Shell", "OverviewActive", GLib.Variant("b", not active))),
+            Gio.DBusCallFlags.NO_AUTO_START,
+            500,
+            None,
+        )
+        return True
+    except Exception as e:
+        _gnome_shell_props = None
+        logger.debug("GNOME OverviewActive toggle unavailable (%s)", e)
+        return False
+
+
 def keysym_to_keycode(keysym, _modifiers) -> Tuple[int, int]:  # maybe should take shift into account
     """Reverse the keycode to keysym mapping.
 
@@ -1107,6 +1190,10 @@ def keysym_to_keycode(keysym, _modifiers) -> Tuple[int, int]:  # maybe should ta
     It may not be completely general.
     """
     group = kbdgroup() or 0
+    cache_key = (keysym, group)
+    cached = _keycode_cache.get(cache_key)
+    if cached is not None:
+        return cached
     keycodes = gkeymap.get_entries_for_keyval(keysym)
     (keycode, level) = (None, None)
     for k in keycodes.keys:  # mappings that have the correct group
@@ -1114,6 +1201,7 @@ def keysym_to_keycode(keysym, _modifiers) -> Tuple[int, int]:  # maybe should ta
             keycode = k.keycode
             level = k.level
     if keycode or group == 0:
+        _keycode_cache[cache_key] = (keycode, level)
         return keycode, level
 
     for k in keycodes.keys:  # mappings for group 0 where keycode only has group 0 mappings
@@ -1122,6 +1210,7 @@ def keysym_to_keycode(keysym, _modifiers) -> Tuple[int, int]:  # maybe should ta
             if a and all(mk.group == 0 for mk in m):
                 keycode = k.keycode
                 level = k.level
+    _keycode_cache[cache_key] = (keycode, level)
     return keycode, level
 
 
@@ -1185,8 +1274,10 @@ class KeyPress(Action):
                 self.mods(level, modifiers, _KEY_RELEASE)
 
     def evaluate(self, feature, notification: HIDPPNotification, device, last_result):
+        if self.action == CLICK and self.key_names == ["Super_L"] and _toggle_gnome_overview():
+            return None
         if gkeymap:
-            current = gkeymap.get_modifier_state()
+            current = 0 if wayland else gkeymap.get_modifier_state()
             if logger.isEnabledFor(logging.INFO):
                 logger.info(
                     "KeyPress action: %s %s, group %s, modifiers %s",
@@ -1198,7 +1289,8 @@ class KeyPress(Action):
             if self.action != RELEASE:
                 self.keyDown(self.key_symbols, current)
             if self.action == CLICK:
-                time.sleep(0.02)  # prevent Wayland compositors from dropping 0ms uinput press+release bursts
+                hold = 0.035 if len(self.key_symbols) == 1 else 0.025
+                time.sleep(hold)  # prevent Wayland compositors from dropping 0ms uinput press+release bursts
             if self.action != DEPRESS:
                 self.keyUp(reversed(self.key_symbols), current)
             time.sleep(0.01)
@@ -1558,6 +1650,9 @@ def load_config_rule_file():
 
     if os.path.isfile(_file_path):
         rules = _load_rule_config(_file_path)
+        if evdev and any(getattr(r, "source", None) == _file_path for r in rules.components):
+            # Pre-warm virtual keyboard early so udev/libinput register it before the first rule fires
+            setup_uinput(settle=False)
 
 
 def _load_rule_config(file_path: str) -> Rule:

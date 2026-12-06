@@ -833,7 +833,8 @@ class RawXYProcessing:
     def start(self, key):
         device_key = next((k for k in self.device.keys if k.key == key), None)
         if device_key:
-            self.keys.append(device_key)
+            if device_key not in self.keys:
+                self.keys.append(device_key)
             if not self.active:
                 self.active = True
                 self.activate_action()
@@ -846,7 +847,10 @@ class RawXYProcessing:
             if processing_key:
                 processing_key.set_rawXY_reporting(False)
                 self.keys.remove(processing_key)
+                if self.initiating_key == processing_key:
+                    self.initiating_key = None
             if not self.keys:
+                self.initiating_key = None
                 try:
                     self.device.remove_notification_handler(self.name)
                 except Exception:

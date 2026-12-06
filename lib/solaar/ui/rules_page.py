@@ -21,6 +21,7 @@ format is exactly what Solaar writes. Rules with parts this page doesn't edit op
 """
 
 import copy
+import difflib
 import logging
 import shlex
 
@@ -68,6 +69,23 @@ _MODIFIER_KEYSYMS = (
     (Gdk.ModifierType.SHIFT_MASK, "Shift_L"),
     (Gdk.ModifierType.MOD1_MASK, "Alt_L"),
     (Gdk.ModifierType.SUPER_MASK, "Super_L"),
+)
+_MODIFIER_NAMES = frozenset(
+    {
+        "Shift_L",
+        "Shift_R",
+        "Control_L",
+        "Control_R",
+        "Alt_L",
+        "Alt_R",
+        "Super_L",
+        "Super_R",
+        "Meta_L",
+        "Meta_R",
+        "Hyper_L",
+        "Hyper_R",
+        "ISO_Level3_Shift",
+    }
 )
 
 
@@ -138,11 +156,209 @@ def _simple(components):
 
 def _problem(components):
     for c in components:
-        if isinstance(c, dict) and "Key" in c:
+        if not isinstance(c, dict):
+            continue
+        if "Key" in c:
             name = c["Key"][0] if isinstance(c["Key"], list) and c["Key"] else c["Key"]
             if not _valid_key(name):
                 return _("“%s” isn’t a key Solaar knows, so this rule never runs") % name
+        elif "Execute" in c:
+            args = c["Execute"]
+            if not args or (isinstance(args, list) and not any(str(a).strip() for a in args)):
+                return _("Command is empty, so this rule won’t run")
     return None
+
+
+def _user_rule():
+    top = diversion.rules
+    for r in getattr(top, "components", []):
+        if isinstance(r, diversion.Rule) and r.source == diversion._file_path:
+            return r
+    return None
+
+
+def user_rules_data():
+    """List of user rule component lists, read from Solaar's live diversion rules."""
+    user = _user_rule()
+    return [[c.data() for c in r.components] for r in (user.components if user else [])]
+
+
+def save_user_rules_data(rules_list):
+    """Write a list of rule component lists through Solaar's rule-file persistence."""
+    user = diversion.Rule([{"Rule": c} for c in rules_list], source=diversion._file_path)
+    top = diversion.rules
+    components = getattr(top, "components", None)
+    if components is None or top is diversion.built_in_rules:
+        diversion.rules = diversion.Rule([user, diversion.built_in_rules])
+    else:
+        for i, r in enumerate(components):
+            if isinstance(r, diversion.Rule) and r.source == diversion._file_path:
+                components[i] = user
+                break
+        else:
+            components.insert(0, user)
+    return bool(diversion._save_config_rule_file(diversion._file_path))
+
+
+def _rule_matches_control(components, control_name):
+    """Return 'gesture', 'key', or None depending on whether a rule is triggered by control_name."""
+    if not control_name:
+        return None
+    conditions, _actions = _split(components)
+    for c in conditions:
+        if not isinstance(c, dict) or not c:
+            continue
+        kind, value = next(iter(c.items()))
+        if kind == "Key":
+            name = value[0] if isinstance(value, list) and value else value
+            if str(name) == control_name:
+                return "key"
+        elif kind == "MouseGesture":
+            moves = value if isinstance(value, list) else [value]
+            if moves and str(moves[0]) == control_name:
+                return "gesture"
+    return None
+
+
+def rules_for_control(control_name, rules_list=None):
+    """Return (key_rules, gesture_rules) matching a Solaar control name."""
+    key_rules, gesture_rules = [], []
+    for comps in user_rules_data() if rules_list is None else rules_list:
+        hit = _rule_matches_control(comps, control_name)
+        if hit == "key":
+            key_rules.append(comps)
+        elif hit == "gesture":
+            gesture_rules.append(comps)
+    return key_rules, gesture_rules
+
+
+def describe_rule(components):
+    """Plain-language one-line summary for the side pane (e.g. 'when pressed, run ...')."""
+    conditions, actions = _split(components)
+    when_text = ""
+    if conditions:
+        kind, value = next(iter(conditions[0].items()))
+        if kind == "Key":
+            _name, state = (value + ["pressed"])[:2] if isinstance(value, list) else (value, "pressed")
+            when_text = _("when %s") % _(state)
+        elif kind == "MouseGesture":
+            moves = value if isinstance(value, list) else [value]
+            rest = [m for m in moves[1:] if m in _ARROWS]
+            when_text = _("on %s") % ", ".join(_ARROWS[m] for m in rest) if rest else _("on click")
+    then_text = ""
+    if actions:
+        kind, value = next(iter(actions[0].items()))
+        if kind == "Execute":
+            args = value if isinstance(value, list) else [value]
+            then_text = _("run %s") % " ".join(str(a) for a in args)
+        elif kind == "KeyPress":
+            keys, _send = value if isinstance(value, list) and len(value) == 2 else (value, "click")
+            keys = keys if isinstance(keys, list) else [keys]
+            then_text = _("press %s") % " + ".join(_key_name(str(k)) for k in keys)
+        else:
+            then_text = str(kind)
+    if when_text and then_text:
+        return f"{when_text}, {then_text}"
+    return then_text or when_text
+
+
+def upsert_control_rule(control_name, action_dict, gesture=False):
+    """Replace the first simple rule for control_name (or append a new one) and save."""
+    rules_list = user_rules_data()
+    new_rule = (
+        [{"MouseGesture": [control_name]}, action_dict]
+        if gesture
+        else [{"Key": [control_name, "pressed"]}, action_dict]
+    )
+    target_kind = "gesture" if gesture else "key"
+    for idx, comps in enumerate(rules_list):
+        if _rule_matches_control(comps, control_name) == target_kind and _simple(comps):
+            rules_list[idx] = new_rule
+            break
+    else:
+        rules_list.append(new_rule)
+    return save_user_rules_data(rules_list)
+
+
+def _normalize_recorded_keysym(event):
+    keysym = Gdk.keyval_name(event.keyval) or ""
+    # When Shift is held, GDK reports uppercase letters (e.g. "H"); Solaar rules use lowercase ("h") + Shift_L.
+    if len(keysym) == 1 and keysym.isupper() and (event.state & Gdk.ModifierType.SHIFT_MASK):
+        lower = Gdk.keyval_name(Gdk.keyval_to_lower(event.keyval))
+        if lower:
+            keysym = lower
+    return keysym
+
+
+def record_keys(button, on_keys):
+    """Listen for the next key combination (or standalone modifier tap) and hand back its key names."""
+    popover = Gtk.Popover()
+    popover.set_relative_to(button)
+    popover.get_style_context().add_class("sf-popover")
+    popover.add(_label(_("Press the keys now…  Esc cancels"), "sf-caption"))
+    popover.get_child().show()
+    toplevel = button.get_toplevel()
+    pending_mod = [None]
+    finished = [False]
+
+    def _cleanup():
+        for h in (press_handler, release_handler):
+            if toplevel.handler_is_connected(h):
+                toplevel.disconnect(h)
+
+    def _finish(keys):
+        if finished[0]:
+            return
+        finished[0] = True
+        _cleanup()
+        popover.popdown()
+        if keys:
+            on_keys(keys)
+
+    def _pressed(_w, event):
+        keysym = _normalize_recorded_keysym(event)
+        if not keysym:
+            return True
+        if keysym == "Escape":
+            _finish(None)
+            return True
+        if keysym in _MODIFIER_NAMES:
+            pending_mod[0] = keysym
+            return True  # allow either combo or standalone modifier tap on release
+        pending_mod[0] = None
+        mods = [name for mask, name in _MODIFIER_KEYSYMS if event.state & mask]
+        _finish(mods + [keysym])
+        return True
+
+    def _released(_w, event):
+        keysym = Gdk.keyval_name(event.keyval) or ""
+        if pending_mod[0] and keysym == pending_mod[0]:
+            _finish([keysym])
+            return True
+        return False
+
+    press_handler = toplevel.connect("key-press-event", _pressed)
+    release_handler = toplevel.connect("key-release-event", _released)
+    popover.connect("closed", lambda *_a: _cleanup())
+    popover.popup()
+
+
+def count_rule_changes(current_rules, saved_rules):
+    """Minimal edit count between saved_rules and current_rules (so deleting rule #1 counts as 1)."""
+    a = [repr(r) for r in saved_rules]
+    b = [repr(r) for r in current_rules]
+    matcher = difflib.SequenceMatcher(None, a, b)
+    total = 0
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        if tag == "replace":
+            total += max(i2 - i1, j2 - j1)
+        elif tag == "delete":
+            total += i2 - i1
+        elif tag == "insert":
+            total += j2 - j1
+    return total
 
 
 def _summary(components):
@@ -210,10 +426,13 @@ class RulesPage(Gtk.ScrolledWindow):
         self._query = ""
 
         column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        column.set_size_request(_WIDTH, -1)
         column.set_halign(Gtk.Align.CENTER)
         column.set_margin_top(24)
         column.set_margin_bottom(24)
+        column.set_margin_start(24)
+        column.set_margin_end(24)
+        self._column = column
+        self.connect("size-allocate", self._on_resize)
         self._search = Gtk.SearchEntry()
         self._search.set_placeholder_text(_("Search rules"))
         self._search.get_style_context().add_class("sf-search")
@@ -227,44 +446,26 @@ class RulesPage(Gtk.ScrolledWindow):
 
     # data
 
+    def _on_resize(self, _widget, alloc):
+        target = max(480, min(_WIDTH, alloc.width - 48))
+        if self._column.get_size_request()[0] != target:
+            self._column.set_size_request(target, -1)
+
     def load(self):
-        user = self._user_rule()
-        self._rules = [[c.data() for c in r.components] for r in (user.components if user else [])]
+        self._rules = user_rules_data()
         self._saved = copy.deepcopy(self._rules)
         self._editing = None
         self.render()
         self._changed()
 
-    @staticmethod
-    def _user_rule():
-        top = diversion.rules
-        for r in getattr(top, "components", []):
-            if isinstance(r, diversion.Rule) and r.source == diversion._file_path:
-                return r
-        return None
-
     def dirty(self):
         return self._rules != self._saved
 
     def changes(self):
-        if len(self._rules) != len(self._saved):
-            return abs(len(self._rules) - len(self._saved)) + sum(a != b for a, b in zip(self._rules, self._saved))
-        return sum(a != b for a, b in zip(self._rules, self._saved))
+        return count_rule_changes(self._rules, self._saved)
 
     def save(self):
-        user = diversion.Rule([{"Rule": c} for c in self._rules], source=diversion._file_path)
-        top = diversion.rules
-        components = getattr(top, "components", None)
-        if components is None or top is diversion.built_in_rules:
-            diversion.rules = diversion.Rule([user, diversion.built_in_rules])
-        else:
-            for i, r in enumerate(components):
-                if isinstance(r, diversion.Rule) and r.source == diversion._file_path:
-                    components[i] = user
-                    break
-            else:
-                components.insert(0, user)
-        if diversion._save_config_rule_file(diversion._file_path):
+        if save_user_rules_data(self._rules):
             self._saved = copy.deepcopy(self._rules)
             self._changed()
             return True
@@ -273,6 +474,18 @@ class RulesPage(Gtk.ScrolledWindow):
     def discard(self):
         diversion.load_config_rule_file()
         self.load()
+
+    def focus_control(self, control_name):
+        """Filter/open the first rule matching control_name (called from 'Edit in Rules')."""
+        self.load()
+        self._search.set_text("")
+        self._query = ""
+        for idx, comps in enumerate(self._rules):
+            if _rule_matches_control(comps, control_name) is not None:
+                if _simple(comps):
+                    self._editing = idx
+                break
+        self.render()
 
     def add_rule(self):
         self._rules.append([{"MouseGesture": ["MultiPlatform Gesture Button"]}, {"KeyPress": [["Super_L"], "click"]}])
@@ -381,7 +594,9 @@ class RulesPage(Gtk.ScrolledWindow):
     # editing
 
     def _edit(self, index):
-        if _simple(self._rules[index]) or _problem(self._rules[index]):
+        # Only open the 2-column inline editor for simple 1-condition -> 1-action rules;
+        # multi-component rules open in the full editor so extra parts are never truncated.
+        if _simple(self._rules[index]):
             self._editing = index
             self.render()
         else:
@@ -415,14 +630,31 @@ class RulesPage(Gtk.ScrolledWindow):
         self._rules[index] = components
         self._changed()
 
+    def _current_pair(self, index):
+        conditions, actions = _split(self._rules[index])
+        condition = conditions[0] if conditions else {"Key": ["", "pressed"]}
+        action = actions[0] if actions else {"KeyPress": [[], "click"]}
+        return condition, action
+
+    def _update_condition(self, index, new_condition, rerender=False):
+        _condition, action = self._current_pair(index)
+        self._set(index, [new_condition, action])
+        if rerender:
+            self.render()
+
+    def _update_action(self, index, new_action, rerender=False):
+        condition, _action = self._current_pair(index)
+        self._set(index, [condition, new_action])
+        if rerender:
+            self.render()
+
     def _editor(self, index, components):
         conditions, actions = _split(components)
         condition = conditions[0] if conditions else {"Key": ["", "pressed"]}
         action = actions[0] if actions else {"KeyPress": [[], "click"]}
         cols = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12, homogeneous=True)
-        cols.set_size_request(_WIDTH - 30, -1)
-        cols.pack_start(self._when_panel(index, condition, action), True, True, 0)
-        cols.pack_start(self._then_panel(index, condition, action), True, True, 0)
+        cols.pack_start(self._when_panel(index, condition), True, True, 0)
+        cols.pack_start(self._then_panel(index, action), True, True, 0)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
         box.pack_start(cols, False, False, 0)
 
@@ -499,13 +731,12 @@ class RulesPage(Gtk.ScrolledWindow):
                     names.update(str(k) for k in setting.choices)
         return sorted(n for n in names if n)
 
-    def _when_panel(self, index, condition, action):
+    def _when_panel(self, index, condition):
         kind, value = next(iter(condition.items()))
         rows = []
 
         def replace(new_condition):
-            self._set(index, [new_condition, action])
-            self.render()
+            self._update_condition(index, new_condition, rerender=True)
 
         kinds = [("MouseGesture", _("Mouse gesture")), ("Key", _("Key press"))]
         if kind == "MouseGesture":
@@ -515,12 +746,21 @@ class RulesPage(Gtk.ScrolledWindow):
             rows.append(
                 (
                     _("Condition"),
-                    self._dropdown(kinds, kind, lambda k: replace({"Key": [button or "", "pressed"]} if k == "Key" else condition)),
+                    self._dropdown(kinds, kind, lambda k: replace({"Key": [button or "", "pressed"]} if k == "Key" else self._current_pair(index)[0])),
                 )
             )
             keys = [(k, _button_name(k)) for k in self._known_keys(button)]
             rows.append(
-                (_("Button"), self._dropdown(keys, button, lambda b: replace({"MouseGesture": [b] + ([movement] if movement else [])})))
+                (
+                    _("Button"),
+                    self._dropdown(
+                        keys,
+                        button,
+                        lambda b: replace(
+                            {"MouseGesture": [b] + ([m] if (m := self._current_gesture_movement(index)) else [])}
+                        ),
+                    ),
+                )
             )
             rows.append(
                 (
@@ -528,7 +768,11 @@ class RulesPage(Gtk.ScrolledWindow):
                     self._segmented(
                         [(t, v) for t, v in _MOVEMENTS],
                         movement,
-                        lambda m: self._set(index, [{"MouseGesture": [button] + ([m] if m else [])}, action]),
+                        lambda m: self._update_condition(
+                            index,
+                            {"MouseGesture": ([button] if button else []) + ([m] if m else [])},
+                            rerender=False,
+                        ),
                     ),
                 )
             )
@@ -537,36 +781,65 @@ class RulesPage(Gtk.ScrolledWindow):
             rows.append(
                 (
                     _("Condition"),
-                    self._dropdown(kinds, kind, lambda k: replace({"MouseGesture": [name]} if k == "MouseGesture" else condition)),
+                    self._dropdown(kinds, kind, lambda k: replace({"MouseGesture": [name]} if k == "MouseGesture" else self._current_pair(index)[0])),
                 )
             )
             keys = [(k, k) for k in self._known_keys(name if _valid_key(name) else "")]
-            rows.append((_("Key"), self._dropdown(keys, name if _valid_key(name) else None, lambda k: replace({"Key": [k, state]}))))
+            rows.append(
+                (
+                    _("Key"),
+                    self._dropdown(
+                        keys,
+                        name if _valid_key(name) else None,
+                        lambda k: replace({"Key": [k, self._current_key_state(index)]}),
+                    ),
+                )
+            )
             rows.append(
                 (
                     _("When"),
                     self._segmented(
                         [(_("Pressed"), "pressed"), (_("Released"), "released")],
                         state,
-                        lambda s: self._set(index, [{"Key": [name, s]}, action]),
+                        lambda s: self._update_condition(index, {"Key": [name, s]}, rerender=False),
                     ),
                 )
             )
         return self._panel(_("WHEN"), rows)
 
-    def _then_panel(self, index, condition, action):
+    def _current_gesture_movement(self, index):
+        cond, _action = self._current_pair(index)
+        val = cond.get("MouseGesture", [])
+        moves = val if isinstance(val, list) else [val]
+        return next((m for m in moves if m in _ARROWS), None)
+
+    def _current_key_state(self, index):
+        cond, _action = self._current_pair(index)
+        val = cond.get("Key", ["", "pressed"])
+        return val[1] if isinstance(val, list) and len(val) > 1 else "pressed"
+
+    def _current_keypress_send(self, index):
+        _cond, act = self._current_pair(index)
+        val = act.get("KeyPress", [[], "click"])
+        return val[1] if isinstance(val, list) and len(val) == 2 else "click"
+
+    def _then_panel(self, index, action):
         kind, value = next(iter(action.items()))
         rows = []
 
         def replace(new_action):
-            self._set(index, [condition, new_action])
-            self.render()
+            self._update_action(index, new_action, rerender=True)
 
         kinds = [("KeyPress", _("Press keys")), ("Execute", _("Run a command"))]
         if kind == "KeyPress":
             keys, send = value if isinstance(value, list) and len(value) == 2 else (value, "click")
             keys = keys if isinstance(keys, list) else [keys]
-            rows.append((_("Action"), self._dropdown(kinds, kind, lambda k: replace({"Execute": []} if k == "Execute" else action))))
+            rows.append(
+                (
+                    _("Action"),
+                    self._dropdown(kinds, kind, lambda k: replace({"Execute": []} if k == "Execute" else self._current_pair(index)[1])),
+                )
+            )
             caps = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
             for i, k in enumerate(keys):
                 if i:
@@ -575,18 +848,27 @@ class RulesPage(Gtk.ScrolledWindow):
             record = Gtk.Button(label=_("Record"))
             record.get_style_context().add_class("sf-pill-button")
             record.get_style_context().add_class("small")
-            record.connect("clicked", lambda b: self._record(b, lambda ks: replace({"KeyPress": [ks, send]})))
+            record.connect("clicked", lambda b: record_keys(b, lambda ks: replace({"KeyPress": [ks, self._current_keypress_send(index)]})))
             caps.pack_start(record, False, False, 4)
             rows.append((_("Keys"), caps))
             rows.append(
                 (
                     _("Send as"),
-                    self._segmented(list(_SEND_AS), send, lambda s: self._set(index, [condition, {"KeyPress": [keys, s]}])),
+                    self._segmented(
+                        list(_SEND_AS),
+                        send,
+                        lambda s: self._update_action(index, {"KeyPress": [keys, s]}, rerender=False),
+                    ),
                 )
             )
         else:
             args = value if isinstance(value, list) else [value]
-            rows.append((_("Action"), self._dropdown(kinds, kind, lambda k: replace({"KeyPress": [[], "click"]} if k == "KeyPress" else action))))
+            rows.append(
+                (
+                    _("Action"),
+                    self._dropdown(kinds, kind, lambda k: replace({"KeyPress": [[], "click"]} if k == "KeyPress" else self._current_pair(index)[1])),
+                )
+            )
             entry = Gtk.Entry()
             entry.get_style_context().add_class("sf-entry")
             entry.set_text(shlex.join(args) if args else "")
@@ -594,37 +876,23 @@ class RulesPage(Gtk.ScrolledWindow):
             entry.set_width_chars(22)
 
             def _typed(e):
-                try:
-                    parts = shlex.split(e.get_text())
-                except ValueError:
+                ctx = e.get_style_context()
+                text = e.get_text().strip()
+                if not text:
+                    ctx.add_class("sf-entry-error")
+                    e.set_tooltip_text(_("Command cannot be empty"))
+                    self._update_action(index, {"Execute": []}, rerender=False)
                     return
-                self._set(index, [condition, {"Execute": parts}])
+                try:
+                    parts = shlex.split(text)
+                except ValueError as err:
+                    ctx.add_class("sf-entry-error")
+                    e.set_tooltip_text(str(err))
+                    return
+                ctx.remove_class("sf-entry-error")
+                e.set_tooltip_text(None)
+                self._update_action(index, {"Execute": parts}, rerender=False)
 
             entry.connect("changed", _typed)
             rows.append((_("Command"), entry))
         return self._panel(_("THEN"), rows)
-
-    def _record(self, button, on_keys):
-        """Listen for the next key combination and hand back its key names."""
-        popover = Gtk.Popover()
-        popover.set_relative_to(button)
-        popover.get_style_context().add_class("sf-popover")
-        popover.add(_label(_("Press the keys now…  Esc cancels"), "sf-caption"))
-        popover.get_child().show()
-        toplevel = button.get_toplevel()
-
-        def _pressed(_w, event):
-            keysym = Gdk.keyval_name(event.keyval) or ""
-            if keysym in ("Shift_L", "Shift_R", "Control_L", "Control_R", "Alt_L", "Alt_R", "Super_L", "Super_R", "Meta_L"):
-                return True  # wait for the key that goes with the modifiers
-            toplevel.disconnect(handler)
-            popover.popdown()
-            if keysym == "Escape":
-                return True
-            mods = [name for mask, name in _MODIFIER_KEYSYMS if event.state & mask]
-            on_keys(mods + [keysym])
-            return True
-
-        handler = toplevel.connect("key-press-event", _pressed)
-        popover.connect("closed", lambda *_a: toplevel.handler_is_connected(handler) and toplevel.disconnect(handler))
-        popover.popup()

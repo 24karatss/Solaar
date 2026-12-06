@@ -7,13 +7,13 @@ set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # The installed Solaar's process is named exactly "solaar"; the fork runs as python3, and this
-# script as bash, so the exact-name match never hits either of them.
-installed_running() { pgrep -x solaar >/dev/null; }
+# script as bash, so the exact-name match never hits either of them. Scope to the current user.
+installed_running() { pgrep -u "${USER:-$(id -un)}" -x solaar >/dev/null; }
 
 was_running=false
 if installed_running; then
     was_running=true
-    pkill -x solaar
+    pkill -u "${USER:-$(id -un)}" -x solaar
     for _ in $(seq 50); do
         installed_running || break
         sleep 0.1

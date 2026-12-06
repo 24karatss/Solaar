@@ -39,8 +39,8 @@ _TOKENS = {
         "sf_stage": "#1d1d20",
         "sf_popover": "#38383c",
         "sf_fg": "#ffffff",
-        "sf_dim": "#a7a7ab",
-        "sf_faint": "#6e6e73",
+        "sf_dim": "#b4b4ba",
+        "sf_faint": "#939399",
         "sf_border": "#3d3d42",
         "sf_border_strong": "#55555b",
         "sf_accent": "#78aeed",
@@ -60,8 +60,8 @@ _TOKENS = {
         "sf_stage": "#f4f4f6",
         "sf_popover": "#ffffff",
         "sf_fg": "#2a2a2e",
-        "sf_dim": "#6b6b70",
-        "sf_faint": "#a0a0a5",
+        "sf_dim": "#58585e",
+        "sf_faint": "#6e6e74",
         "sf_border": "#dedee2",
         "sf_border_strong": "#c4c4ca",
         "sf_accent": "#1c71d8",
@@ -80,6 +80,7 @@ _tokens_provider = None
 _rules_provider = None
 _interface_settings = None
 _dark = True
+_rgba_cache = {}
 
 
 def is_dark():
@@ -87,9 +88,12 @@ def is_dark():
 
 
 def color(name):
-    """An RGBA for a token, for widgets drawn with cairo."""
-    rgba = Gdk.RGBA()
-    rgba.parse(_TOKENS["dark" if _dark else "light"]["sf_" + name])
+    """Cached RGBA for a token, for widgets drawn with cairo."""
+    rgba = _rgba_cache.get(name)
+    if rgba is None:
+        rgba = Gdk.RGBA()
+        rgba.parse(_TOKENS["dark" if _dark else "light"]["sf_" + name])
+        _rgba_cache[name] = rgba
     return rgba
 
 
@@ -102,6 +106,7 @@ def _scheme_is_dark():
 def _apply(*_args):
     global _dark
     _dark = _scheme_is_dark()
+    _rgba_cache.clear()
     Gtk.Settings.get_default().props.gtk_application_prefer_dark_theme = _dark
     tokens = _TOKENS["dark" if _dark else "light"]
     css = "".join(f"@define-color {name} {value};\n" for name, value in tokens.items())
@@ -116,7 +121,15 @@ _listeners = []
 
 
 def on_change(callback):
-    _listeners.append(callback)
+    if callback not in _listeners:
+        _listeners.append(callback)
+
+
+def off_change(callback):
+    try:
+        _listeners.remove(callback)
+    except ValueError:
+        pass
 
 
 def init():

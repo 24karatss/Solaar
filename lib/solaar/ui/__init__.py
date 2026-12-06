@@ -33,6 +33,7 @@ from solaar.ui.window import find_device
 from . import common
 from . import desktop_notifications
 from . import diversion_rules
+from . import osd
 from . import tray
 from . import window
 
@@ -59,6 +60,7 @@ def _startup(app, startup_hook, use_tray, show_window):
     logger.debug("startup registered=%s, remote=%s", app.get_is_registered(), app.get_is_remote())
     common.start_async()
     desktop_notifications.init()
+    osd.init()
     if use_tray:
         tray.init(lambda _ignore: window.destroy())
     window.init(show_window, use_tray)
@@ -92,6 +94,7 @@ def _shutdown(_app, shutdown_hook):
     logger.debug("shutdown")
     shutdown_hook()
     common.stop_async()
+    osd.uninit()
     tray.destroy()
     desktop_notifications.uninit()
 
@@ -135,6 +138,7 @@ def _status_changed(device, alert, reason, refresh=False):
 
     need_popup = alert & Alert.SHOW_WINDOW
     window.update(device, need_popup, refresh)
+    osd.refresh_leds()
     diversion_rules.update_devices()
 
     if alert & (Alert.NOTIFICATION | Alert.ATTENTION):
@@ -147,3 +151,4 @@ def status_changed(device, alert=Alert.NONE, reason=None, refresh=False):
 
 def setting_changed(device, setting_class, vals):
     record_setting(device, setting_class, vals)
+    osd.on_setting_changed(device, setting_class, vals)

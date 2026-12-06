@@ -33,6 +33,8 @@ from dataclasses import field
 
 from gi.repository import GLib
 
+from solaar.i18n import _
+
 logger = logging.getLogger(__name__)
 
 CATALOG = "https://assets.openlogi.org"
@@ -40,9 +42,14 @@ _INDEX_MAX_AGE = 7 * 24 * 3600
 _USER_AGENT = "Solaar (visual fork; +https://github.com/pwr-Solaar/Solaar)"
 
 _lock = threading.Lock()
+_index_lock = threading.Lock()
 _index = None
-_results = {}  # device key -> DeviceAssets or None
-_pending = {}  # device key -> [callbacks]
+_results = {}  # hardware key -> DeviceAssets or None
+_pending = {}  # hardware key -> [callbacks]
+
+
+def _removeprefix(text, prefix):
+    return text[len(prefix) :] if text.startswith(prefix) else text
 
 
 @dataclass
@@ -74,8 +81,8 @@ def cache_dir():
     return os.path.join(GLib.get_user_cache_dir(), "solaar", "device-assets")
 
 
-def _fetch(path, dest, sha256=None):
-    if os.path.exists(dest) and (sha256 is None or _sha256(dest) == sha256):
+def _fetch(path, dest, sha256=None, force=False):
+    if not force and os.path.exists(dest) and (sha256 is None or _sha256(dest) == sha256):
         return dest
     url = f"{CATALOG}/{path}"
     request = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
@@ -84,10 +91,18 @@ def _fetch(path, dest, sha256=None):
     if sha256 is not None and hashlib.sha256(data).hexdigest() != sha256:
         raise ValueError(f"checksum mismatch for {url}")
     os.makedirs(os.path.dirname(dest), exist_ok=True)
-    tmp = dest + ".part"
-    with open(tmp, "wb") as f:
-        f.write(data)
-    os.replace(tmp, dest)
+    tmp = f"{dest}.{threading.get_ident()}.part"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, dest)
+    except Exception:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        raise
     return dest
 
 
@@ -98,22 +113,21 @@ def _sha256(path):
 
 def _load_index():
     global _index
-    if _index is not None:
+    with _index_lock:
+        if _index is not None:
+            return _index
+        dest = os.path.join(cache_dir(), "index.json")
+        fresh = os.path.exists(dest) and time.time() - os.path.getmtime(dest) < _INDEX_MAX_AGE
+        if not fresh:
+            try:
+                _fetch("index.json", dest, force=True)
+            except Exception as e:
+                if not os.path.exists(dest):
+                    raise
+                logger.info("device catalog: using cached index (%s)", e)
+        with open(dest) as f:
+            _index = json.load(f).get("devices", {})
         return _index
-    dest = os.path.join(cache_dir(), "index.json")
-    fresh = os.path.exists(dest) and time.time() - os.path.getmtime(dest) < _INDEX_MAX_AGE
-    if not fresh:
-        try:
-            if os.path.exists(dest):
-                os.remove(dest)
-            _fetch("index.json", dest)
-        except Exception as e:
-            if not os.path.exists(dest):
-                raise
-            logger.info("device catalog: using cached index (%s)", e)
-    with open(dest) as f:
-        _index = json.load(f).get("devices", {})
-    return _index
 
 
 def _device_ids(device):
@@ -166,10 +180,10 @@ _ROOT_NAMES = {
 def _slot_name(assignment):
     root = assignment.get("rootName") or ""
     if root in _ROOT_NAMES:
-        return _ROOT_NAMES[root]
+        return _(_ROOT_NAMES[root])
     if root.endswith("_KEY") and root[:-4] and (root[0] == "F" or root[:-4] in ("INS", "DEL")):
         return root[:-4].capitalize() if root[0] != "F" else root[:-4]
-    name = assignment.get("slotName", "").removeprefix("SLOT_NAME_").replace("_", " ").lower()
+    name = _removeprefix(assignment.get("slotName", ""), "SLOT_NAME_").replace("_", " ").lower()
     return name[:1].upper() + name[1:]
 
 
@@ -183,8 +197,8 @@ def _parse_hotspots(image):
         marker = a.get("marker", {})
         label = a.get("label", {})
         side = label.get("x", 0)  # labels above or below (x == 0) are placed by position
-        function = a.get("slotName", "").removeprefix("SLOT_NAME_").replace("_", " ").lower()
-        function = _FUNCTION_NAMES.get(function, function[:1].upper() + function[1:])
+        function = _removeprefix(a.get("slotName", ""), "SLOT_NAME_").replace("_", " ").lower()
+        function = _(_FUNCTION_NAMES[function]) if function in _FUNCTION_NAMES else function[:1].upper() + function[1:]
         x, y = marker.get("x", 0) / 100, marker.get("y", 0) / 100
         spots.append(Hotspot(int(tail), _slot_name(a), x, y, int(side), function))
     return spots
@@ -220,7 +234,14 @@ def _resolve(device):
     for key in wanted:
         src = resources.get(key)
         if src and src.endswith(".png"):
-            assets.images[key] = _fetch(base + src, os.path.join(folder, src), files.get(src, {}).get("sha256"))
+            local_path = _fetch(base + src, os.path.join(folder, src), files.get(src, {}).get("sha256"))
+            assets.images[key] = local_path
+            try:
+                from . import device_stage
+
+                device_stage.preload_pixbuf(local_path)
+            except Exception:
+                pass
     for image in metadata.get("images", []):
         if image.get("key") in assets.images:
             assets.hotspots[image["key"]] = _parse_hotspots(image)
@@ -249,8 +270,22 @@ def _parse_panels(image):
 
 
 def _key(device):
-    # identity only: reading serial or name here could mean a device round trip in the main loop
-    return id(device)
+    # Stable hardware identity without triggering HID++ round trips on the main loop.
+    # Avoids id(device) reuse bugs when devices disconnect and new ones are allocated.
+    ids = []
+    for attr in ("product_id", "wpid"):
+        val = getattr(device, attr, None)
+        if val:
+            ids.append(str(val).lower()[-4:])
+    # Only read _modelId if already cached on the device object to avoid blocking I/O.
+    cached_model = getattr(device, "_modelId", None)
+    if cached_model:
+        ids.append(str(cached_model).lower())
+    kind = str(getattr(device, "kind", "") or "")
+    name = str(getattr(device, "codename", None) or getattr(device, "name", "") or "")
+    if ids:
+        return (tuple(ids), kind)
+    return (name, kind, getattr(device, "number", None))
 
 
 def lookup(device, callback):

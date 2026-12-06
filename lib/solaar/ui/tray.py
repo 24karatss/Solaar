@@ -50,9 +50,9 @@ def _create_menu(quit_handler):
     # per-device menu entries will be generated as-needed
     menu = Gtk.Menu()
 
-    no_receiver = Gtk.MenuItem.new_with_label(_("No supported device found"))
-    no_receiver.set_sensitive(False)
-    menu.append(no_receiver)
+    # When no peripherals are visible (e.g. only an unpaired receiver), keep a clickable way to open Solaar
+    open_solaar = action.make_image_menu_item(_("Open %s") % NAME, None, window.popup)
+    menu.append(open_solaar)
     menu.append(Gtk.SeparatorMenuItem.new())
 
     menu.append(action.make_image_menu_item(_("Quit %s") % NAME, None, quit_handler))
@@ -66,7 +66,7 @@ def _create_menu(quit_handler):
 def _tray_icon_name(device):
     if device is None or not device.online:
         return "solaar-tray-disconnected-symbolic"
-    state = window._battery_state(device)
+    state = window.battery_state(device)
     if state is None:
         return "solaar-tray-full-symbolic"
     _text, percent, grade, charging, _icon_name = state
@@ -78,10 +78,13 @@ def _tray_icon_name(device):
 
 
 def _icon_dir():
-    """The folder holding the tray icons: the source tree's share/ when run from source, else the installed one."""
+    """The folder holding the tray icons: the source tree's share/ when run from source, else installed dirs."""
     here = os.path.dirname(os.path.abspath(__file__))
+    data_dirs = [GLib.get_user_data_dir()] + list(GLib.get_system_data_dirs())
     candidates = [os.path.join(here, "..", "..", "..", "share", "solaar", "icons")]
-    candidates += [os.path.join(d, "solaar", "icons") for d in GLib.get_system_data_dirs()]
+    for d in data_dirs:
+        candidates.append(os.path.join(d, "solaar", "icons"))
+        candidates.append(os.path.join(d, "icons", "hicolor", "scalable", "apps"))
     for folder in candidates:
         if os.path.isfile(os.path.join(folder, "solaar-tray-full-symbolic.svg")):
             return os.path.normpath(folder)
@@ -92,7 +95,7 @@ def _menu_battery_icon(device):
     """GNOME's own battery icons for the menu rows, so the Shell recolours them too."""
     if not device.online:
         return "battery-missing-symbolic"
-    state = window._battery_state(device)
+    state = window.battery_state(device)
     if state is None or state[1] is None:
         return "battery-missing-symbolic"
     rounded = min(100, max(0, round(state[1] / 10) * 10))
@@ -104,7 +107,7 @@ def _menu_battery_icon(device):
 def _menu_label(device):
     if not device.online:
         return f"{device.name} · " + _("Offline")
-    state = window._battery_state(device)
+    state = window.battery_state(device)
     return f"{device.name} · {state[0]}" if state else device.name
 
 
@@ -241,7 +244,10 @@ except ImportError:
     logger.debug("using StatusIcon")
 
     def _create(menu):
-        icon = Gtk.StatusIcon.new_from_icon_name(icons.TRAY_INIT)
+        icon_folder = _icon_dir()
+        if icon_folder:
+            Gtk.IconTheme.get_default().append_search_path(icon_folder)
+        icon = Gtk.StatusIcon.new_from_icon_name(_tray_icon_name(None))
         icon.set_name(NAME.lower())
         icon.set_title(NAME)
         icon.set_tooltip_text(NAME)
@@ -265,15 +271,8 @@ except ImportError:
         tooltip = "\n".join(tooltip_lines).rstrip("\n")
         _icon.set_tooltip_markup(tooltip)
 
-        if _picked_device and gtk.battery_icons_style != "solaar":
-            _ignore, _ignore, name, device = _picked_device
-            battery_level = device.battery_info.level if device.battery_info is not None else None
-            battery_charging = device.battery_info.charging() if device.battery_info is not None else None
-            tray_icon_name = icons.battery(battery_level, battery_charging)
-        else:
-            # there may be a receiver, but no peripherals
-            tray_icon_name = icons.TRAY_OKAY if _devices_info else icons.TRAY_ATTENTION
-        _icon.set_from_icon_name(tray_icon_name)
+        device = _picked_device[3] if _picked_device else None
+        _icon.set_from_icon_name(_tray_icon_name(device))
 
     _icon_before_attention = None
 
@@ -496,7 +495,8 @@ def update(device=None):
 
         menu_items = _menu.get_children()
         no_receivers_index = len(_devices_info)
-        menu_items[no_receivers_index].set_visible(not _devices_info)
+        has_peripherals = any(info[1] is not None for info in _devices_info)
+        menu_items[no_receivers_index].set_visible(not has_peripherals)
 
     global _picked_device
     if (not _picked_device or _last_scroll == 0) and device is not None and device.kind is not None:

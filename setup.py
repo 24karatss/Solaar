@@ -88,6 +88,7 @@ setup(
     },
     package_dir={"": "lib"},
     packages=find_packages(where="lib"),
+    package_data={"solaar.ui": ["style.css"]},
     data_files=list(_data_files()),
     include_package_data=True,
     entry_points={

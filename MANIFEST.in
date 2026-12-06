@@ -1,3 +1,4 @@
-include COPYRIGHT LICENSE.txt README.md CHANGELOG.md lib/solaar/version lib/solaar/commit
+include COPYRIGHT LICENSE.txt README.md CHANGELOG.md lib/solaar/version lib/solaar/commit lib/solaar/ui/style.css
 recursive-include rules.d *
 recursive-include share/locale *
+recursive-include share/solaar/icons *

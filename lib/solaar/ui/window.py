@@ -32,6 +32,7 @@ from solaar.i18n import _
 from solaar.i18n import ngettext
 
 from . import action
+from . import action_pane
 from . import config_panel
 from . import device_assets
 from . import device_stage
@@ -202,26 +203,69 @@ def _unpair_current_device(*_args):
         action.unpair(_window, device)
 
 
+def _toggle_setting_locks(*_args):
+    show = not config_panel.locks_visible()
+    config_panel.set_locks_visible(show)
+    if _header is not None and "locks" in _header._main._menu._items:
+        _header._main._menu._items["locks"].set_property(
+            "text", _("Hide setting locks") if show else _("Show setting locks")
+        )
+
+
+def _confirm_discard_rules():
+    if _rules_page is None or not _rules_page.dirty():
+        return True
+    dialog = Gtk.MessageDialog(
+        transient_for=_window,
+        modal=True,
+        message_type=Gtk.MessageType.WARNING,
+        buttons=Gtk.ButtonsType.NONE,
+        text=_("You have unsaved rule changes"),
+    )
+    dialog.format_secondary_text(_("Save your rule changes before quitting, or discard them."))
+    dialog.add_button(_("Discard"), Gtk.ResponseType.NO)
+    dialog.add_button(_("Cancel"), Gtk.ResponseType.CANCEL)
+    dialog.add_button(_("Save"), Gtk.ResponseType.YES)
+    response = dialog.run()
+    dialog.destroy()
+    if response == Gtk.ResponseType.YES:
+        return _rules_page.save()
+    return response == Gtk.ResponseType.NO
+
+
+def _quit_app(*_args):
+    if _confirm_discard_rules():
+        destroy()
+
+
 _rules_mode = False
 
 
 def _open_rules(*_args):
     """Show the Rules page in place of a device."""
     global _rules_mode
+    _close_action_pane()
     _rules_mode = True
     _tree.get_selection().unselect_all()
     _show_rules_page()
+
+
+def _open_rules_for_control(control_name):
+    _open_rules()
+    if _rules_page is not None:
+        _rules_page.focus_control(control_name)
 
 
 def _show_rules_page():
     main = _header._main
     main._title.set_text(_("Rules"))
     main._tabs.set_visible(False)
+    main._battery.set_visible(False)
     main._pill.set_visible(False)
     main._menu.set_visible(False)
     main._rules.set_visible(True)
     _statusbar.set_visible(True)
-    for item in (_statusbar._battery, _statusbar._link, _statusbar._host):
+    for item in (_statusbar._link, _statusbar._host):
         item.set_visible(False)
     _rules_dirty(_rules_page.changes())
     _sidebar._rules_button.get_style_context().add_class("selected")
@@ -413,7 +457,7 @@ def _create_headerbar():
         _menu_button(
             "open-menu",
             _("Main menu"),
-            [(_("Rules"), _open_rules), (_("About %s") % NAME, about.show), None, (_("Quit %s") % NAME, destroy)],
+            [(_("Rules"), _open_rules), (_("About %s") % NAME, about.show), None, (_("Quit %s") % NAME, _quit_app)],
         )
     )
     titlebar.pack_start(side, False, False, 0)
@@ -432,7 +476,12 @@ def _create_headerbar():
     main._tabs.set_valign(Gtk.Align.CENTER)
     main.set_custom_title(main._tabs)
 
-    main._menu = _menu_button("view-more", _("Device menu"), [(_("Unpair"), _unpair_current_device)])
+    main._menu = _menu_button(
+        "view-more",
+        _("Device menu"),
+        [(_("Show setting locks"), _toggle_setting_locks), None, (_("Unpair"), _unpair_current_device)],
+    )
+    main._menu._items["locks"] = main._menu._items[_("Show setting locks")]
     main.pack_end(main._menu)
 
     # Rules page actions, as in the design: + Discard Save
@@ -466,6 +515,17 @@ def _create_headerbar():
     pill.pack_start(pill._text, False, False, 0)
     main.pack_end(pill)
     main._pill = pill
+
+    # Header battery readout, immediately to the left of the Connected pill
+    batt = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+    batt.get_style_context().add_class("sf-header-battery")
+    batt.set_valign(Gtk.Align.CENTER)
+    batt._icon = _icon("battery-good", 14)
+    batt._text = _label("")
+    batt.pack_start(batt._icon, False, False, 0)
+    batt.pack_start(batt._text, False, False, 0)
+    main.pack_end(batt)
+    main._battery = batt
 
     titlebar.pack_start(main, True, True, 0)
     titlebar.show_all()
@@ -529,28 +589,80 @@ def _create_battery_card():
     return card
 
 
-# Where things sit on each tab, in the Figma frames' 950×686 stage:
+# Where things sit on each tab, relative to the Figma frames' 950×686 reference stage:
 # picture (x or None to centre, y, width, height) and settings column (x or None, width, top or None to centre)
 _FRAMES = {
     ("tuning", False): ((90, 73, 333, 520), (500, 400, None)),
     ("tuning", True): ((None, 36, 600, 268), (None, 560, 328)),
     ("device", False): ((110, 115, 300, 457), (490, 400, None)),
     ("device", True): ((50, 254, 400, 178), (490, 400, None)),
-    ("controls", True): (None, (None, 520, 584)),
+    ("controls", True): (None, (None, 520, -1)),  # bottom-aligned strip (e.g. Media keys first)
     ("controls", None): (None, (None, 620, 32)),  # no picture: the plain list of settings
 }
 
 
-_CANVAS = (950, 686)  # the stage of the Figma frames
+def _apply_column_layout(page, width, height):
+    spec = getattr(page, "_column_spec", None)
+    if spec is None or width <= 0 or height <= 0:
+        return
+    layout_key = (spec, width, height)
+    if getattr(page, "_last_col_layout", None) == layout_key:
+        return
+    page._last_col_layout = layout_key
+    x, target_w, top = spec
+    scroll, column = page._scroll, page._column
+    if top == -1:
+        # Controls page with a picture: tight bottom strip so it never covers the stage or steals clicks
+        col_w = max(200, min(target_w, width - 32))
+        scroll.set_halign(Gtk.Align.CENTER)
+        scroll.set_valign(Gtk.Align.END)
+        scroll.set_margin_start(16)
+        scroll.set_margin_end(16)
+        scroll.set_margin_top(0)
+        scroll.set_margin_bottom(22)
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.NEVER)
+        scroll.set_size_request(col_w, -1)
+        column.set_size_request(col_w, -1)
+        column.set_valign(Gtk.Align.END)
+        column.set_margin_top(0)
+        column.set_margin_bottom(0)
+        return
+
+    scroll.set_policy(Gtk.PolicyType.AUTOMATIC if x is None and top == 32 else Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+    scroll.set_valign(Gtk.Align.FILL)
+    scroll.set_margin_bottom(0)
+    if x is None:
+        col_w = max(280, min(target_w, width - 48))
+        scroll.set_halign(Gtk.Align.CENTER)
+        scroll.set_margin_start(0)
+        scroll.set_margin_end(0)
+        margin_top = int(top * min(1.0, height / 686.0)) if top is not None else 0
+        scroll.set_margin_top(margin_top)
+        scroll.set_size_request(col_w, -1)
+        column.set_size_request(col_w, -1)
+        column.set_valign(Gtk.Align.START if top is not None else Gtk.Align.CENTER)
+        column.set_margin_top(0)
+        column.set_margin_bottom(24 if top is not None else 0)
+    else:
+        pad = 24 if width < 820 else 48
+        col_w = max(280, min(target_w, int(width * 0.48) - pad // 2))
+        scroll.set_halign(Gtk.Align.END)
+        scroll.set_margin_start(0)
+        scroll.set_margin_end(pad)
+        scroll.set_margin_top(0)
+        scroll.set_size_request(col_w, -1)
+        column.set_size_request(col_w, -1)
+        column.set_valign(Gtk.Align.CENTER)
+        column.set_margin_top(20)
+        column.set_margin_bottom(20)
 
 
 def _stage_page(column, with_links=False):
-    """A page that is one stage: the device picture, with a settings column laid over it.
-    The stage keeps the design's 950×686 size and is centred in larger windows (or scrolls in smaller ones)."""
+    """Responsive stage: device picture with a settings column overlaid without fixed-size clipping."""
     overlay = Gtk.Overlay()
-    overlay.set_size_request(*_CANVAS)
-    overlay.set_halign(Gtk.Align.CENTER)
-    overlay.set_valign(Gtk.Align.CENTER)
+    overlay.set_hexpand(True)
+    overlay.set_vexpand(True)
+    overlay.get_style_context().add_class("sf-stage")
     stage = device_stage.DeviceStage()
     overlay.add(stage)
     icon = Gtk.Image()
@@ -568,49 +680,54 @@ def _stage_page(column, with_links=False):
         overlay.add_overlay(links)
         overlay.set_overlay_pass_through(links, True)
         links.connect("draw", _draw_panel_links)
-        overlay.connect("size-allocate", lambda *_a: links.queue_draw())
     scroll = _scrolled(column)
     scroll.set_propagate_natural_width(False)
     overlay.add_overlay(scroll)
     if links is not None:
         scroll.get_vadjustment().connect("value-changed", lambda *_a: links.queue_draw())
-    outer = Gtk.ScrolledWindow()
-    outer.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.NEVER)
-    outer.get_style_context().add_class("sf-stage")
-    outer.add(overlay)
-    outer.get_child().get_style_context().add_class("sf-stage")  # the viewport
-    outer._stage, outer._icon, outer._scroll, outer._column, outer._links = stage, icon, scroll, column, links
-    return outer
+
+    def _on_alloc(_w, alloc):
+        _apply_column_layout(overlay, alloc.width, alloc.height)
+        if links is not None:
+            links.queue_draw()
+
+    overlay.connect("size-allocate", _on_alloc)
+    overlay._stage, overlay._icon, overlay._scroll, overlay._column, overlay._links = stage, icon, scroll, column, links
+    overlay._column_spec = None
+    return overlay
 
 
 def _place_column(page, spec):
-    """Put a page's settings column where the design has it."""
-    x, width, top = spec
-    scroll, column = page._scroll, page._column
-    scroll.set_halign(Gtk.Align.CENTER if x is None else Gtk.Align.START)
-    scroll.set_margin_start(0 if x is None else x)
-    scroll.set_size_request(width, -1)
-    column.set_size_request(width, -1)
-    column.set_valign(Gtk.Align.START if top is not None else Gtk.Align.CENTER)
-    column.set_margin_top(top if top is not None else 0)
-    column.set_margin_bottom(0)
-    column.set_margin_start(0)
-    column.set_margin_end(0)
+    """Put a page's settings column where the design has it, adapting to the current stage size."""
+    page._column_spec = spec
+    alloc = page.get_allocation()
+    _apply_column_layout(page, alloc.width if alloc.width > 1 else 950, alloc.height if alloc.height > 1 else 686)
 
 
 def _create_device_page(config_pages):
     page = Gtk.Stack()
     page.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
 
-    # buttons or keys: the picture with callouts; a keyboard's Fn row sits under it
-    controls = _stage_page(config_pages["controls"])
+    # buttons or keys: responsive stage on the left + collapsible right ActionPane
+    controls_stage = _stage_page(config_pages["controls"])
     hint = _label(_("Select a button to change what it does"), "sf-hint", xalign=0.5)
     hint.set_halign(Gtk.Align.CENTER)
     hint.set_valign(Gtk.Align.END)
-    hint.set_margin_bottom(30)
-    controls._stage.add_overlay(hint)
-    controls._stage.hint = hint
-    page.add_titled(controls, "controls", _("Buttons"))
+    hint.set_margin_bottom(24)
+    controls_stage._stage.add_overlay(hint)
+    controls_stage._stage.hint = hint
+
+    controls_wrap = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+    controls_wrap.get_style_context().add_class("sf-stage")
+    controls_wrap.pack_start(controls_stage, True, True, 0)
+    pane = action_pane.ActionPane(
+        pretty_action=_pretty_action,
+        on_edit_rules=_open_rules_for_control,
+        on_rules_changed=_rules_changed_from_pane,
+        on_close=lambda: controls_stage._stage.set_selected(None),
+    )
+    controls_wrap.pack_end(pane, False, False, 0)
+    page.add_titled(controls_wrap, "controls", _("Buttons"))
 
     # point and scroll or backlight
     tuning = _stage_page(config_pages["tuning"], with_links=True)
@@ -626,8 +743,12 @@ def _create_device_page(config_pages):
     device = _stage_page(column)
     page.add_titled(device, "device", _("Device"))
 
-    page._controls = controls
-    page._stage = controls._stage
+    page.connect("notify::visible-child", lambda *_a: _close_action_pane())
+
+    page._controls_wrap = controls_wrap
+    page._controls = controls_stage
+    page._action_pane = pane
+    page._stage = controls_stage._stage
     page._tuning = tuning
     page._tuning_child = tuning
     page._links = tuning._links
@@ -716,7 +837,6 @@ def _create_statusbar():
         bar.pack_start(box, False, False, 0)
         return box
 
-    bar._battery = item("battery-good")
     bar._link = item("bluetooth-active")
     bar._host = item("computer")
     bar._note = _label("")
@@ -741,6 +861,13 @@ def _create(delete_action):
     window.set_role("status-window")
     window.get_style_context().add_class("solaar")
     window.get_style_context().add_class("sf-window")
+    def _on_key_press(_w, event):
+        if event.keyval == Gdk.KEY_Escape and _device_page is not None and _device_page._action_pane.is_open():
+            _close_action_pane()
+            return True
+        return False
+
+    window.connect("key-press-event", _on_key_press)
     window.connect(GtkSignal.DELETE_EVENT.value, delete_action)
 
     _header = _create_headerbar()
@@ -782,6 +909,7 @@ def _create(delete_action):
 
     _pages.set_visible_child_name("empty")
     _header._main._tabs.set_visible(False)
+    _header._main._battery.set_visible(False)
     _header._main._pill.set_visible(False)
     _header._main._menu.set_visible(False)
     _statusbar.set_visible(False)
@@ -1059,7 +1187,7 @@ def _update_receiver_panel(receiver, full=False):
     _pages.set_visible_child_name("receiver")
 
 
-def _battery_state(device):
+def battery_state(device):
     info = device.battery_info
     if info is None:
         return None
@@ -1084,14 +1212,17 @@ def _battery_state(device):
     return text, percent, grade, charging, icons.battery(level, charging)
 
 
+_battery_state = battery_state  # backwards-compatible alias
+
 _GRADE_TEXT = {"good": "Good", "low": "Low", "critical": "Critical"}
 
 
 def _update_battery(device, is_online):
     card = _device_page._battery
-    state = _battery_state(device)
+    header_batt = _header._main._battery
+    state = battery_state(device)
     _device_page._battery_group.set_visible(state is not None)
-    _statusbar._battery.set_visible(state is not None)
+    header_batt.set_visible(state is not None)
     if state is None:
         return
     text, percent, grade, charging, icon_name = state
@@ -1116,8 +1247,13 @@ def _update_battery(device, is_online):
     card._bar.set_visible(percent is not None)
     if percent is not None:
         card._bar.set_value(max(0, min(100, percent)))
-    _statusbar._battery._text.set_text(text)
-    _statusbar._battery._icon.set_from_icon_name(_symbolic(icon_name), Gtk.IconSize.MENU)
+    header_batt._text.set_text(text)
+    header_batt._icon.set_from_icon_name(_symbolic(icon_name), Gtk.IconSize.MENU)
+    hb_ctx = header_batt.get_style_context()
+    for g in ("low", "critical"):
+        hb_ctx.remove_class(g)
+    if grade != "good":
+        hb_ctx.add_class(grade)
 
 
 def _update_device_panel(device, full=False):
@@ -1149,7 +1285,8 @@ def _update_device_panel(device, full=False):
     _update_host(device)
     _statusbar.set_visible(True)
 
-    _device_page.set_sensitive(is_online)
+    # Keep the page browsable when offline (Details, last battery, serial reveal stay usable);
+    # individual editable controls are disabled inside config_panel.update().
     if full:
         config_panel.update(device, is_online)
         _update_tabs(device)
@@ -1176,7 +1313,7 @@ def _is_keyboard(device):
 def _update_tabs(device):
     keyboard = _is_keyboard(device)
     page = _device_page
-    page.child_set_property(page._controls, "title", _("Keys") if keyboard else _("Buttons"))
+    page.child_set_property(page._controls_wrap, "title", _("Keys") if keyboard else _("Buttons"))
     if keyboard:
         tuning_title = _("Backlight") if config_panel.group_has_content("tuning", "Backlight") else _("Settings")
     else:
@@ -1189,7 +1326,7 @@ def _update_tabs(device):
 
 
 def _layout_pages():
-    """Place pictures and settings columns at the positions of the Figma frames."""
+    """Place pictures and settings columns responsively according to the Figma layouts."""
     page = _device_page
     keyboard = getattr(page, "_keyboard", False)
     for name, child in (("tuning", page._tuning), ("device", page._device)):
@@ -1205,10 +1342,14 @@ def _show_tabs():
     _layout_pages()
     # with a picture, buttons are changed through their callouts; the lists stay for devices without one
     config_panel.suppress_groups("controls", ("Button actions", "Gestures", "More buttons") if has_stage else ())
-    page._controls.set_visible(has_stage or config_panel.page_has_content("controls"))
+    has_controls_rows = config_panel.page_has_content("controls")
+    # Hide the controls overlay scroll completely when empty so it can never intercept stage clicks
+    page._controls._scroll.set_visible(has_controls_rows)
+    page._stage.hint.set_visible(has_stage and not has_controls_rows)
+    page._controls_wrap.set_visible(has_stage or has_controls_rows)
     page._stage.set_visible(has_stage)
     page._tuning_child.set_visible(config_panel.page_has_content("tuning"))
-    visible = [c for c in (page._controls, page._tuning_child, page._device) if c.get_visible()]
+    visible = [c for c in (page._controls_wrap, page._tuning_child, page._device) if c.get_visible()]
     if page.get_visible_child() not in visible and visible:
         page.set_visible_child(visible[0])
     _header._main._tabs.set_visible(len(visible) > 1)
@@ -1217,7 +1358,21 @@ def _show_tabs():
 # device pictures and callouts
 
 
+def _close_action_pane():
+    if _device_page is not None:
+        _device_page._action_pane.close()
+        _device_page._stage.set_selected(None)
+
+
+def _rules_changed_from_pane():
+    if _rules_page is not None:
+        _rules_page.load()
+    if _current_device is not None:
+        _refresh_callouts(_current_device)
+
+
 def _clear_pictures():
+    _close_action_pane()
     page = _device_page
     page._stage.set_picture(None)
     for area in (page._tuning, page._device):
@@ -1229,10 +1384,16 @@ def _clear_pictures():
 def _show_assets(device, assets):
     if device is not _current_device:
         return False
+    _close_action_pane()
     page = _device_page
     icon_name = _symbolic(icons.device_icon_name(device.name, device.kind))
     key, path = assets.image("device_buttons_image", "device_keys_image") if assets else (None, None)
-    page._stage.set_picture(path, assets.hotspots.get(key, []) if assets else [], _callout_clicked)
+    page._stage.set_picture(
+        path,
+        assets.hotspots.get(key, []) if assets else [],
+        _callout_clicked,
+        on_background_click=_close_action_pane,
+    )
     keyboard = _is_keyboard(device)
     for name, area, keys in (
         ("tuning", page._tuning, ("device_point_scroll_image", "device_image")),
@@ -1267,8 +1428,12 @@ def _draw_panel_links(area, cr):
         point = stage.image_point(x, y)
         if heading is None or point is None or not heading.get_mapped():
             continue
-        hx, hy = stage.translate_coordinates(area, *point)
-        tx, ty = heading.translate_coordinates(area, 0, heading.get_allocated_height() / 2)
+        p1 = stage.translate_coordinates(area, *point)
+        p2 = heading.translate_coordinates(area, 0, heading.get_allocated_height() / 2)
+        if p1 is None or p2 is None:
+            continue
+        hx, hy = p1
+        tx, ty = p2
         cr.set_source_rgba(line.red, line.green, line.blue, 1)
         cr.set_line_width(1)
         cr.move_to(hx, hy)
@@ -1309,132 +1474,105 @@ def _pretty_action(text):
     text = str(text)
     if text.startswith("Mouse ") and len(text) > 6:
         text = text[6:]
-    text = _ACTION_NAMES.get(text.lower(), text)
+    lowered = text.lower()
+    if lowered in _ACTION_NAMES:
+        return _(_ACTION_NAMES[lowered])
     words = text.split(" ")
     if len(words) > 2 and words[-1].lower() == "button":
         words = words[:-1]
     return _sentence(" ".join(words))
 
 
-def _callout_state(device, spot):
-    """(text, fixed) for a callout: what the button currently does."""
+def _callout_state(device, spot, rules_list=None):
+    """(label_text, value_text, fixed) for a callout: what the button currently does."""
     divert = config_panel.find_setting(device, "divert-keys")
     remap = config_panel.find_setting(device, "reprogrammable-keys")
     cid = spot.cid
     divertable = divert is not None and cid in divert.choices
     remappable = remap is not None and cid in remap.choices
+    keyboard = _is_keyboard(device)
+    label_text = spot.name
+    control_name = action_pane.control_name_for_cid(device, cid)
+    _key_rules, gesture_rules = (
+        rules_page.rules_for_control(control_name, rules_list=rules_list) if control_name else ([], [])
+    )
+
     if divertable and divert._value:
         mode = divert._value.get(cid)
-        if mode is not None and int(mode) == 1:
-            return _("Runs a rule"), False
         if mode is not None and int(mode) != 0:
-            return _sentence(_choice_name(divert, cid, mode)), False
+            if keyboard and spot.function and spot.function.lower() != spot.name.lower():
+                label_text = f"{spot.name} · {spot.function}"
+            if gesture_rules and (int(mode) == 2 or not _key_rules):
+                return label_text, ngettext("%d gesture", "%d gestures", len(gesture_rules)) % len(gesture_rules), False
+            if int(mode) == 1:
+                return label_text, _("Runs a rule"), False
+            return label_text, _sentence(_choice_name(divert, cid, mode)), False
     if remappable and remap._value and remap._value.get(cid) is not None:
-        return _sentence(_choice_name(remap, cid, remap._value.get(cid))), False
+        val = remap._value.get(cid)
+        pretty = _sentence(_choice_name(remap, cid, val))
+        if keyboard and int(val) != int(cid) and spot.function and spot.function.lower() != spot.name.lower():
+            label_text = f"{spot.name} · {spot.function}"
+        return label_text, pretty, False
     if spot.function and spot.function != spot.name:
-        return spot.function, not (divertable or remappable)
+        return label_text, spot.function, not (divertable or remappable)
     if divertable or remappable:
-        return "…", False
-    return _("Default"), True
+        return label_text, "…", False
+    return label_text, _("Default"), True
 
 
 def _refresh_callouts(device):
     stage = _device_page._stage
+    all_rules = rules_page.user_rules_data()
     for spot in stage._spots:
         callout = stage.callout(spot.cid)
         if callout is not None:
-            text, fixed = _callout_state(device, spot)
-            callout.set_value(text, fixed)
+            label_text, value_text, fixed = _callout_state(device, spot, rules_list=all_rules)
+            callout.set_label_text(label_text)
+            callout.set_value(value_text, fixed)
 
 
 def _setting_updated(setting):
     if _current_device is not None and setting._device is _current_device:
-        if setting.name in ("divert-keys", "reprogrammable-keys"):
+        if setting.name in ("divert-keys", "reprogrammable-keys", "persistent-remappable-keys"):
             _refresh_callouts(_current_device)
+            if _device_page is not None and _device_page._action_pane.is_open():
+                _device_page._action_pane.refresh()
         elif setting.name == "change-host":
             _update_host(_current_device)
 
 
-def _callout_clicked(cid, callout):
+def _callout_clicked(cid, _callout):
     device = _current_device
     if device is None:
         return
+    pane = _device_page._action_pane
     stage = _device_page._stage
+    if pane.current_cid() == cid:
+        _close_action_pane()
+        return
     spot = next((s for s in stage._spots if s.cid == cid), None)
-    callout.set_selected(True)
-
-    popover = Gtk.Popover()
-    popover.get_style_context().add_class("sf-popover")
-    popover.set_relative_to(callout)
-    alloc = callout.get_allocation()
-    left_side = alloc.x + alloc.width / 2 < stage.get_allocated_width() / 2
-    landscape = alloc.y < 200 and alloc.width < 160
-    popover.set_position(Gtk.PositionType.BOTTOM if landscape else (Gtk.PositionType.RIGHT if left_side else Gtk.PositionType.LEFT))
-    popover.connect("closed", lambda _p: callout.set_selected(False))
-
-    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-    box.set_size_request(300, -1)
-    box.pack_start(_label(spot.name if spot else "", "sf-popover-title"), False, False, 0)
-    box.pack_start(_label(_("Choose what pressing it does"), "sf-caption"), False, False, 0)
-
-    sections = (
-        ("reprogrammable-keys", _("Button action")),
-        ("divert-keys", _("Handled by")),
-        ("persistent-remappable-keys", _("Stored on the device")),
-    )
-    for name, title in sections:
-        setting = config_panel.find_setting(device, name)
-        if setting is None or cid not in setting.choices:
-            continue
-        current = setting._value.get(cid) if setting._value else None
-        box.pack_start(_label(title, "sf-group-title"), False, False, 0)
-        listbox = Gtk.ListBox()
-        listbox.get_style_context().add_class("sf-boxed")
-        listbox.get_style_context().add_class("sf-choices")
-        listbox.set_selection_mode(Gtk.SelectionMode.NONE)
-        for choice in setting.choices[cid]:
-            row = Gtk.ListBoxRow()
-            row._choice = choice
-            line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            text = _("Runs a rule") if name == "divert-keys" and int(choice) == 1 else _pretty_action(_(str(choice)))
-            line.pack_start(_label(text), True, True, 0)
-            if current is not None and int(choice) == int(current):
-                line.pack_end(_icon("object-select", 14), False, False, 0)
-            row.add(line)
-            listbox.add(row)
-
-        def _chosen(_lb, row, setting=setting, name=name):
-            config_panel.unlock_setting(device, name)
-            config_panel.change_setting(device, setting, [cid, row._choice])
-            popover.popdown()
-
-        listbox.connect("row-activated", _chosen)
-        if len(setting.choices[cid]) > 7:
-            scroll = Gtk.ScrolledWindow()
-            scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-            scroll.set_min_content_height(280)
-            scroll.add(listbox)
-            box.pack_start(scroll, False, False, 0)
-        else:
-            box.pack_start(listbox, False, False, 0)
-    box.show_all()
-    popover.add(box)
-    popover.popup()
+    if spot is None:
+        return
+    stage.set_selected(cid)
+    pane.open_for(device, spot, keyboard=_is_keyboard(device))
 
 
 def _update_info_panel(device, full=False):
     global _current_device
     if device is None and _rules_mode:
         _current_device = None
+        _close_action_pane()
         _show_rules_page()
         _sync_sidebar()
         return
     if device is None:
         # no selected device, show the 'empty' panel
         _current_device = None
+        _close_action_pane()
         _pages.set_visible_child_name("empty")
         _header._main._title.set_text(NAME)
         _header._main._tabs.set_visible(False)
+        _header._main._battery.set_visible(False)
         _header._main._pill.set_visible(False)
         _header._main._menu.set_visible(False)
         _statusbar.set_visible(False)
@@ -1449,12 +1587,16 @@ def _update_info_panel(device, full=False):
     _header._main._title.set_text(device.codename if device.kind is not None else device.name)
 
     if device.kind is None:
+        _close_action_pane()
         _header._main._tabs.set_visible(False)
+        _header._main._battery.set_visible(False)
         _header._main._pill.set_visible(False)
         _header._main._menu.set_visible(False)
         _statusbar.set_visible(False)
         _update_receiver_panel(device, full)
     else:
+        if changed:
+            _close_action_pane()
         _update_device_panel(device, full or changed)
         if full or changed:
             _update_details(device)
@@ -1496,6 +1638,13 @@ _current_device = None
 _rules_page = None
 
 
+def _delete_destroy(_w=None, _event=None):
+    if not _confirm_discard_rules():
+        return True  # cancel close
+    destroy()
+    return False
+
+
 def init(show_window, hide_on_close):
     Gtk.Window.set_default_icon_name(NAME.lower())
     style.init()
@@ -1503,13 +1652,13 @@ def init(show_window, hide_on_close):
     global _model, _tree, _window
     _model = Gtk.TreeStore(*_COLUMN_TYPES)
     _tree = _create_tree(_model)
-    _window = _create(_hide if hide_on_close else destroy)
+    _window = _create(_hide if hide_on_close else _delete_destroy)
     if show_window:
         _window.present()
 
 
 def destroy(_ignore1=None, _ignore2=None):
-    global _model, _tree, _window, _sidebar, _header, _pages, _device_page, _receiver_page, _statusbar, _current_device
+    global _model, _tree, _window, _sidebar, _header, _pages, _device_page, _receiver_page, _statusbar, _current_device, _rules_page
     w, _window = _window, None
     if w is not None:
         w.destroy()
@@ -1517,6 +1666,7 @@ def destroy(_ignore1=None, _ignore2=None):
     config_panel.destroy()
 
     _current_device = None
+    _rules_page = None
     _statusbar = None
     _receiver_page = None
     _device_page = None

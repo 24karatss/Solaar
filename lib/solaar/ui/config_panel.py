@@ -130,7 +130,7 @@ class Control:
         _write_async(self.sbox.setting, self.get_value(), self.sbox)
 
     def layout(self, sbox, label, change, spinner, failed):
-        sbox.pack_start(label, False, False, 0)
+        sbox.pack_start(label, True, True, 0)
         sbox.pack_end(change, False, False, 0)
         fill = sbox.setting.kind == settings.Kind.RANGE or sbox.setting.kind == settings.Kind.HETERO
         sbox.pack_end(self, fill, fill, 0)
@@ -206,6 +206,8 @@ class RangeRowControl(SliderControl):
         name = self.sbox.setting.name
         if name == "pointer_speed" and value == 256:
             text = _("Normal") + " · 256"
+        elif name in ("backlight_level", "brightness_control"):
+            text = _("Level %d") % value
         elif "duration" in name:
             text = _format_seconds(value)
         else:
@@ -450,14 +452,17 @@ class HostCardsControl(Gtk.Box, Control):
         self._cards = {}
         self._value = None
         for choice in sbox.setting.choices:
-            number, _sep, host = str(choice).partition(":")
+            number, _sep, raw_host = str(choice).partition(":")
+            host = raw_host.strip()
+            is_empty = not host
             card = Gtk.Button()
             card.get_style_context().add_class("sf-host")
+            card._empty = is_empty
             box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
             badge = Gtk.Label(label=number, xalign=0.5)
             badge.get_style_context().add_class("sf-host-number")
             badge.set_halign(Gtk.Align.START)
-            name = Gtk.Label(label=host or _("Host %s") % number, xalign=0)
+            name = Gtk.Label(label=host if host else _("Empty"), xalign=0)
             name.get_style_context().add_class("sf-host-name")
             name.set_ellipsize(Pango.EllipsizeMode.END)
             card._state = Gtk.Label(label="", xalign=0)
@@ -470,8 +475,8 @@ class HostCardsControl(Gtk.Box, Control):
             self.pack_start(card, True, True, 0)
             self._cards[int(choice)] = card
 
-    def _clicked(self, _card, value, host_name):
-        if value == self._value or not self.get_sensitive():
+    def _clicked(self, card, value, host_name):
+        if value == self._value or card._empty or not self.get_sensitive():
             return
         device = self.sbox.setting._device
         dialog = Gtk.MessageDialog(
@@ -501,8 +506,16 @@ class HostCardsControl(Gtk.Box, Control):
         self._value = int(value)
         for v, card in self._cards.items():
             ctx = card.get_style_context()
-            (ctx.add_class if v == self._value else ctx.remove_class)("current")
-            card._state.set_text(_("This computer") if v == self._value else _("Switch to it"))
+            is_current = v == self._value
+            (ctx.add_class if is_current else ctx.remove_class)("current")
+            is_empty = card._empty and not is_current
+            (ctx.add_class if is_empty else ctx.remove_class)("empty")
+            if is_current:
+                card._state.set_text(_("This computer"))
+            elif is_empty:
+                card._state.set_text(_("Not paired"))
+            else:
+                card._state.set_text(_("Switch to it"))
 
     def layout(self, sbox, label, change, spinner, failed):
         sbox.set_orientation(Gtk.Orientation.VERTICAL)
@@ -1352,16 +1365,34 @@ def _change_click(button, sbox):
     return True
 
 
+_show_locks = False
+
+
+def locks_visible():
+    return _show_locks
+
+
+def set_locks_visible(visible):
+    """Toggle per-setting lock buttons so power users can still set Ignore / Locked states."""
+    global _show_locks
+    _show_locks = bool(visible)
+    for sbox in _items.values():
+        button = sbox._change_icon.get_parent()
+        if button is not None:
+            button.set_no_show_all(not _show_locks)
+            button.set_visible(_show_locks)
+
+
 def _change_icon(allowed, icon):
     if allowed in _allowables_icons:
         icon._allowed = allowed
         icon.set_from_icon_name(_allowables_icons[allowed], Gtk.IconSize.MENU)
         icon.set_tooltip_text(_allowables_tooltips[allowed])
-        # no lock in the design: changing a setting unlocks it (see _write_async)
+        # hidden by default (changing a setting unlocks it), optionally shown via Device menu
         button = icon.get_parent()
         if button is not None:
-            button.set_visible(False)
-            button.set_no_show_all(True)
+            button.set_no_show_all(not _show_locks)
+            button.set_visible(_show_locks)
 
 
 # Labels from the design for common settings: (title, subtitle)
@@ -1400,12 +1431,17 @@ def _create_sbox(s, _device):
         sbox.set_tooltip_text(s.description)
     lbl = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
     lbl.set_valign(Gtk.Align.CENTER)
+    lbl.set_halign(Gtk.Align.FILL)
     label_text, description = _FRIENDLY.get(s.name, (None, None))
-    if label_text is None:
+    if label_text is not None:
+        label_text = _(label_text)
+        description = _(description) if description else ""
+    else:
         label_text = _sentence_case(s.label)
         description = (s.description or "").strip().split("\n")[0].strip()
     title = Gtk.Label(label=label_text, xalign=0)
     title.get_style_context().add_class("sf-setting-title")
+    title.set_ellipsize(Pango.EllipsizeMode.END)
     lbl.pack_start(title, False, False, 0)
     if description:
         subtitle = Gtk.Label(label=description, xalign=0)
@@ -1413,7 +1449,7 @@ def _create_sbox(s, _device):
         subtitle.set_line_wrap(True)
         subtitle.set_lines(2)
         subtitle.set_ellipsize(Pango.EllipsizeMode.END)
-        subtitle.set_max_width_chars(46)
+        subtitle.set_max_width_chars(36)
         lbl.pack_start(subtitle, False, False, 0)
     label = Gtk.EventBox()
     label.add(lbl)
@@ -1425,7 +1461,6 @@ def _create_sbox(s, _device):
     sbox._failed = failed
     change_icon = Gtk.Image.new_from_icon_name("changes-prevent", Gtk.IconSize.MENU)
     sbox._change_icon = change_icon
-    _change_icon(False, change_icon)
     change = Gtk.Button()
     change.set_relief(Gtk.ReliefStyle.NONE)
     change.get_style_context().add_class("sf-lock")
@@ -1433,6 +1468,7 @@ def _create_sbox(s, _device):
     change.add(change_icon)
     change.set_sensitive(True)
     change.connect(GtkSignal.CLICKED.value, _change_click, sbox)
+    _change_icon(False, change_icon)
 
     editor_path = getattr(s, "editor_class", None)
     if editor_path:
@@ -1494,7 +1530,7 @@ def _update_setting_item(sbox, value, is_online=True, sensitive=True, null_okay=
     sbox._spinner.stop()
     sensitive = sbox._change_icon._allowed if sensitive is None else sensitive
     name = sbox.setting.name
-    can_function = not _gate_blocks(sbox.setting._device, name)
+    can_function = bool(is_online) and not _gate_blocks(sbox.setting._device, name)
     if value is None and not null_okay:
         sbox._control.set_sensitive(can_function)
         _change_icon(sensitive, sbox._change_icon)
@@ -1572,6 +1608,9 @@ def _group(page, title):
         top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         heading = Gtk.Label(label=_(title), xalign=0)
         heading.get_style_context().add_class("sf-group-title")
+        if title == "Keyboard":
+            heading.set_no_show_all(True)
+            heading.set_visible(False)
         top.pack_start(heading, False, False, 0)
         group.pack_start(top, False, False, 0)
         group._heading = heading
@@ -1646,7 +1685,8 @@ def group_has_content(page, title):
 
 def on_setting_updated(callback):
     """callback(setting) runs after a setting's value is read or written."""
-    _listeners.append(callback)
+    if callback not in _listeners:
+        _listeners.append(callback)
 
 
 def unlock_setting(device, name):
@@ -1736,6 +1776,8 @@ def destroy():
     _pages = None
     _groups.clear()
     _items.clear()
+    _suppressed.clear()
+    _listeners.clear()
 
 
 def change_setting(device, setting, values):

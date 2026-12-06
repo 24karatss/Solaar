@@ -424,6 +424,7 @@ class RulesPage(Gtk.ScrolledWindow):
         self._saved = []
         self._editing = None
         self._query = ""
+        self._cards = {}  # rule index -> rendered card widget for fast in-place swaps
 
         column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         column.set_halign(Gtk.Align.CENTER)
@@ -513,14 +514,34 @@ class RulesPage(Gtk.ScrolledWindow):
     def render(self):
         for child in self._list.get_children():
             self._list.remove(child)
+        self._cards = {}
         for index, components in enumerate(self._rules):
             if self._matches(components):
-                self._list.pack_start(self._card(index, components), False, False, 0)
+                card = self._card(index, components)
+                self._cards[index] = card
+                self._list.pack_start(card, False, False, 0)
         if not self._rules:
             empty = _label(_("No rules yet. Add one with +."), "sf-faint", xalign=0.5)
             empty.set_margin_top(48)
             self._list.pack_start(empty, False, False, 0)
         self._list.show_all()
+
+    def _rerender_cards(self, *indices):
+        """Swap only the changed rule card(s) in-place instead of rebuilding the whole list."""
+        for index in indices:
+            if index is None or not (0 <= index < len(self._rules)):
+                continue
+            old = self._cards.get(index)
+            if old is None:
+                self.render()
+                return
+            pos = self._list.get_children().index(old)
+            self._list.remove(old)
+            new_card = self._card(index, self._rules[index])
+            new_card.show_all()
+            self._cards[index] = new_card
+            self._list.pack_start(new_card, False, False, 0)
+            self._list.reorder_child(new_card, pos)
 
     def _card(self, index, components):
         card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
@@ -574,20 +595,28 @@ class RulesPage(Gtk.ScrolledWindow):
         popover = Gtk.Popover()
         popover.get_style_context().add_class("sf-popover")
         popover.get_style_context().add_class("sf-menu")
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        for text, action, sensitive in (
-            (_("Edit"), lambda: self._edit(index), True),
-            (_("Move up"), lambda: self._move(index, -1), index > 0),
-            (_("Move down"), lambda: self._move(index, 1), index < len(self._rules) - 1),
-            (_("Duplicate"), lambda: self._duplicate(index), True),
-            (_("Delete"), lambda: self._delete(index), True),
-        ):
-            item = Gtk.ModelButton(text=text)
-            item.set_sensitive(sensitive)
-            item.connect("clicked", lambda _b, a=action: a())
-            box.pack_start(item, False, False, 0)
-        box.show_all()
-        popover.add(box)
+        populated = [False]
+
+        def _populate(*_args):
+            if populated[0]:
+                return
+            populated[0] = True
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            for text, action, sensitive in (
+                (_("Edit"), lambda: self._edit(index), True),
+                (_("Move up"), lambda: self._move(index, -1), index > 0),
+                (_("Move down"), lambda: self._move(index, 1), index < len(self._rules) - 1),
+                (_("Duplicate"), lambda: self._duplicate(index), True),
+                (_("Delete"), lambda: self._delete(index), True),
+            ):
+                item = Gtk.ModelButton(text=text)
+                item.set_sensitive(sensitive)
+                item.connect("clicked", lambda _b, a=action: a())
+                box.pack_start(item, False, False, 0)
+            box.show_all()
+            popover.add(box)
+
+        popover.connect("show", _populate)
         button.set_popover(popover)
         return button
 
@@ -597,15 +626,19 @@ class RulesPage(Gtk.ScrolledWindow):
         # Only open the 2-column inline editor for simple 1-condition -> 1-action rules;
         # multi-component rules open in the full editor so extra parts are never truncated.
         if _simple(self._rules[index]):
+            prev = self._editing
             self._editing = index
-            self.render()
+            if prev != index:
+                self._rerender_cards(prev, index)
         else:
             self._open_full_editor()
         return True
 
     def _done(self):
+        prev = self._editing
         self._editing = None
-        self.render()
+        if prev is not None:
+            self._rerender_cards(prev)
 
     def _move(self, index, step):
         j = index + step
@@ -640,13 +673,13 @@ class RulesPage(Gtk.ScrolledWindow):
         _condition, action = self._current_pair(index)
         self._set(index, [new_condition, action])
         if rerender:
-            self.render()
+            self._rerender_cards(index)
 
     def _update_action(self, index, new_action, rerender=False):
         condition, _action = self._current_pair(index)
         self._set(index, [condition, new_action])
         if rerender:
-            self.render()
+            self._rerender_cards(index)
 
     def _editor(self, index, components):
         conditions, actions = _split(components)
@@ -694,7 +727,7 @@ class RulesPage(Gtk.ScrolledWindow):
         return panel
 
     def _dropdown(self, items, current, on_pick):
-        """A value pill that opens the design's choice list."""
+        """A value pill that lazily populates its choice list when opened."""
         button = Gtk.MenuButton()
         button.get_style_context().add_class("sf-dropdown")
         box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -705,7 +738,14 @@ class RulesPage(Gtk.ScrolledWindow):
         box.pack_start(_icon("pan-down-symbolic", 12), False, False, 0)
         button.add(box)
         popover = Gtk.Popover()
-        config_panel.choice_list(popover, items, current, on_pick)
+        populated = [False]
+
+        def _populate(*_args):
+            if not populated[0]:
+                populated[0] = True
+                config_panel.choice_list(popover, items, current, on_pick)
+
+        popover.connect("show", _populate)
         button.set_popover(popover)
         return button
 

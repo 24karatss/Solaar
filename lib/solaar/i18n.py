@@ -40,23 +40,19 @@ def _find_locale_path(locale_domain: str) -> str:
     raise FileNotFoundError(f"Could not find locale path for {locale_domain}")
 
 
-def set_locale_to_system_default() -> None:
-    """Sets locale for translations to the system default.
+def _load_translation() -> gettext.NullTranslations:
+    """Resolve system locale once and return a cached translation object.
 
-    If locale is unsupported, fallback to standard English without
-    translation 'C'.
-
-    Set LC_ALL environment variable to enforce a locale setting e.g.
-    'de_DE.UTF-8'. Run Solaar with your desired localization, for German
-    use:
-    'LC_ALL=de_DE.UTF-8 solaar'
+    Using gettext.gettext() directly re-scans the locale filesystem on every call
+    when no .mo file exists for the active locale (e.g. English). Caching the
+    resolved translation object avoids repeated stat() syscalls in hot UI paths.
     """
     try:
         locale.setlocale(locale.LC_ALL, "")  # system default
     except locale.Error:
         logger.error("User locale not supported by system, using no translation.")
         locale.setlocale(locale.LC_ALL, "C")  # untranslated (English)
-        return
+        return gettext.NullTranslations()
 
     try:
         path = _find_locale_path(_LOCALE_DOMAIN)
@@ -64,10 +60,19 @@ def set_locale_to_system_default() -> None:
         path = None
     gettext.bindtextdomain(_LOCALE_DOMAIN, path)
     gettext.textdomain(_LOCALE_DOMAIN)
-    gettext.install(_LOCALE_DOMAIN)
+    translation = gettext.translation(_LOCALE_DOMAIN, localedir=path, fallback=True)
+    translation.install()
+    return translation
 
 
-set_locale_to_system_default()
+def set_locale_to_system_default() -> None:
+    """Sets locale for translations to the system default."""
+    global _translation, _, ngettext
+    _translation = _load_translation()
+    _ = _translation.gettext
+    ngettext = _translation.ngettext
 
-_ = gettext.gettext
-ngettext = gettext.ngettext
+
+_translation = _load_translation()
+_ = _translation.gettext
+ngettext = _translation.ngettext

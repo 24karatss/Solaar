@@ -244,10 +244,15 @@ _rules_mode = False
 def _open_rules(*_args):
     """Show the Rules page in place of a device."""
     global _rules_mode
+    if _rules_mode:
+        return
     _close_action_pane()
     _rules_mode = True
-    _tree.get_selection().unselect_all()
-    _show_rules_page()
+    selection = _tree.get_selection()
+    if selection.get_selected()[1] is not None:
+        selection.unselect_all()  # triggers _device_selected -> _show_rules_page once
+    else:
+        _show_rules_page()
 
 
 def _open_rules_for_control(control_name):
@@ -707,6 +712,7 @@ def _place_column(page, spec):
 def _create_device_page(config_pages):
     page = Gtk.Stack()
     page.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+    page.set_transition_duration(80)
 
     # buttons or keys: responsive stage on the left + collapsible right ActionPane
     controls_stage = _stage_page(config_pages["controls"])
@@ -881,7 +887,7 @@ def _create(delete_action):
     main = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
     main.get_style_context().add_class("sf-main")
     _pages = Gtk.Stack()
-    _pages.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+    _pages.set_transition_type(Gtk.StackTransitionType.NONE)
     _pages.add_named(_create_empty_page(), "empty")
     _receiver_page = _create_receiver_page()
     _pages.add_named(_receiver_page, "receiver")
@@ -1260,8 +1266,15 @@ def _update_device_panel(device, full=False):
     assert device
     is_online = bool(device.online)
 
-    if device.battery_info is None or device.battery_info.level is None:
-        device.read_battery()
+    if is_online and (device.battery_info is None or device.battery_info.level is None):
+        def _read_batt(dev):
+            try:
+                dev.read_battery()
+            except Exception:
+                return
+            GLib.idle_add(lambda: dev is _current_device and (_update_battery(dev, bool(dev.online)) or False))
+
+        ui_async(_read_batt, device)
     _update_battery(device, is_online)
 
     main = _header._main

@@ -190,6 +190,34 @@ class TestStageAndStyleAndTray(unittest.TestCase):
         self.assertTrue(action_pane._is_scroll_action("Scroll left"))
         self.assertFalse(action_pane._is_scroll_action("Middle click"))
 
+    def test_action_pane_caps_huge_persistent_choice_lists(self):
+        from logitech_receiver import special_keys
+        from logitech_receiver.common import NamedInt
+
+        cid = 86
+        remap_targets = [NamedInt(82, "Middle Button"), NamedInt(86, "Forward Button")]
+        persist_targets = list(special_keys.KEYS_KEYS_MOUSE_HSCROLL)
+        self.assertGreater(len(persist_targets), 1000)
+
+        dev = SimpleNamespace(
+            online=True,
+            settings=[
+                SimpleNamespace(name="reprogrammable-keys", choices={NamedInt(cid, "Forward Button"): remap_targets}, _value={cid: cid}),
+                SimpleNamespace(name="persistent-remappable-keys", choices={NamedInt(cid, "Forward Button"): persist_targets}, _value={cid: cid}),
+            ],
+        )
+        pane = action_pane.ActionPane(lambda s: s, lambda *a: None, lambda *a: None, lambda *a: None)
+        spot = device_assets.Hotspot(cid=cid, name="Forward", x=0.5, y=0.5, side=-1)
+        pane.open_for(dev, spot, keyboard=False)
+        # Must NOT eagerly build 1,879 buttons in _body
+        self.assertLess(len(pane._body.get_children()), 20)
+        self.assertIsNotNone(pane._persist_box)
+        self.assertFalse(pane._persist_box.get_visible())
+        # Searching lazily populates capped matches
+        pane._query = "copy"
+        pane._apply_filter()
+        self.assertLessEqual(len(pane._persist_box.get_children()), action_pane._MAX_SEARCH_PERSIST + 1)
+
 
 class TestOSD(unittest.TestCase):
     def test_backlight_osd_scales_against_device_range(self):

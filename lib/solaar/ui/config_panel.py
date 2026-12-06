@@ -362,11 +362,14 @@ class DropdownChoiceControl(Gtk.MenuButton, Control):
         self.add(box)
         self._popover = Gtk.Popover()
         self._items = {int(c): _(str(c)) for c in sbox.setting.choices}
+        self._popover_dirty = True
+        self._popover.connect("show", self._ensure_popover)
         self.set_popover(self._popover)
-        self._fill()
 
-    def _fill(self):
-        choice_list(self._popover, list(self._items.items()), self._value, lambda v: self._chosen(None, v))
+    def _ensure_popover(self, *_args):
+        if self._popover_dirty:
+            self._popover_dirty = False
+            choice_list(self._popover, list(self._items.items()), self._value, lambda v: self._chosen(None, v))
 
     def _chosen(self, _item, value):
         self._show(value)
@@ -376,7 +379,7 @@ class DropdownChoiceControl(Gtk.MenuButton, Control):
     def _show(self, value):
         self._value = value
         self._label.set_text(self._items.get(value, str(value)))
-        self._fill()
+        self._popover_dirty = True
 
     def get_value(self):
         return self._value
@@ -578,7 +581,16 @@ class ChoiceControlBig(Gtk.Entry, Control):
         self.init(sbox, delegate)
         self.choices = choices if choices is not None else sbox.setting.choices
         self.value = None
-        self.set_width_chars(max([len(str(x)) for x in self.choices]) + 5)
+        self._completion_ready = False
+        self.set_width_chars(24)
+        self.connect("focus-in-event", self._ensure_completion)
+        self.connect(GtkSignal.CHANGED.value, self.changed)
+        self.connect(GtkSignal.ACTIVATE.value, self.activate)
+
+    def _ensure_completion(self, *_args):
+        if self._completion_ready:
+            return False
+        self._completion_ready = True
         liststore = Gtk.ListStore(int, str)
         for v in self.choices:
             liststore.append((int(v), str(v)))
@@ -591,9 +603,8 @@ class ChoiceControlBig(Gtk.Entry, Control):
         completion.set_match_func(lambda completion, key, it: norm(key) in norm(completion.get_model()[it][1]))
         completion.set_text_column(1)
         self.set_completion(completion)
-        self.connect(GtkSignal.CHANGED.value, self.changed)
-        self.connect(GtkSignal.ACTIVATE.value, self.activate)
         completion.connect(GtkSignal.MATCH_SELECTED.value, self.select)
+        return False
 
     def get_value(self):
         choice = self.get_choice()
@@ -609,6 +620,8 @@ class ChoiceControlBig(Gtk.Entry, Control):
 
     def set_choices(self, choices):
         self.choices = choices
+        self._completion_ready = False
+        self.set_completion(None)
 
     def changed(self, *args):
         self.value = self.get_choice()

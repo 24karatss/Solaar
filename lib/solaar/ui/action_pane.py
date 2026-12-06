@@ -31,6 +31,8 @@ from gi.repository import Gtk  # NOQA: E402
 from gi.repository import Pango  # NOQA: E402
 
 _PANE_WIDTH = 276
+_MAX_VISIBLE_CHOICES = 40  # never eagerly create 1,800+ GTK buttons for persistent-remappable-keys
+_MAX_SEARCH_PERSIST = 25
 
 
 def _label(text, *classes, xalign=0, wrap=False, ellipsize=False):
@@ -102,6 +104,8 @@ class ActionPane(Gtk.Revealer):
         self._query = ""
         self._adding_cmd = False
         self._rows_by_section = []  # [(header_widget, [(row_widget, search_text)])]
+        self._persist_source = None  # (setting, cid, divert, current_val, is_diverted) for lazy search
+        self._persist_box = None
 
         # Header
         head = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
@@ -175,6 +179,8 @@ class ActionPane(Gtk.Revealer):
         for child in self._body.get_children():
             self._body.remove(child)
         self._rows_by_section = []
+        self._persist_source = None
+        self._persist_box = None
 
         device = self._device
         spot = self._spot
@@ -191,7 +197,7 @@ class ActionPane(Gtk.Revealer):
             divert_mode = int(divert._value.get(cid))
         is_diverted = divert_mode is not None and divert_mode != 0
 
-        # Primary action section (reprogrammable-keys or persistent-remappable-keys)
+        # Primary action section (reprogrammable-keys, or capped persistent-remappable-keys if no remap)
         primary_name = None
         primary_setting = None
         if remap is not None and cid in remap.choices:
@@ -201,9 +207,27 @@ class ActionPane(Gtk.Revealer):
 
         if primary_setting is not None:
             current_remap = primary_setting._value.get(cid) if primary_setting._value else None
+            all_choices = list(primary_setting.choices[cid])
+            # If the primary list is huge (e.g. 1,800+ persistent keycodes), only render a small
+            # subset upfront and let Search actions filter the full set lazily.
+            if len(all_choices) > _MAX_VISIBLE_CHOICES:
+                shown = []
+                if current_remap is not None:
+                    for c in all_choices:
+                        if int(c) == int(current_remap):
+                            shown.append(c)
+                            break
+                for c in all_choices:
+                    if len(shown) >= _MAX_VISIBLE_CHOICES:
+                        break
+                    if c not in shown:
+                        shown.append(c)
+                self._persist_source = (primary_name, primary_setting, cid, divert, current_remap, is_diverted)
+                all_choices = shown
+
             action_items = []
             scroll_items = []
-            for choice in primary_setting.choices[cid]:
+            for choice in all_choices:
                 pretty = self._pretty_action(_(str(choice)))
                 is_default = int(choice) == int(cid)
                 display = f"{pretty} ({_('default')})" if (self._keyboard and is_default) else pretty
@@ -224,16 +248,15 @@ class ActionPane(Gtk.Revealer):
         if divert is not None and cid in divert.choices:
             self._add_solaar_section(device, cid, control_name, divert, divert_mode, key_rules, gesture_rules)
 
-        # Optional secondary section if both reprogrammable and persistent exist
+        # Persistent remapping has ~1,800+ choices on mice like M720: never build all those buttons
+        # upfront; instead expose them lazily when the user types in Search actions.
         if remap is not None and cid in remap.choices and persist is not None and cid in persist.choices:
             current_persist = persist._value.get(cid) if persist._value else None
-            items = []
-            for choice in persist.choices[cid]:
-                pretty = self._pretty_action(_(str(choice)))
-                is_selected = (not is_diverted) and current_persist is not None and int(choice) == int(current_persist)
-                items.append((choice, pretty, pretty.lower(), is_selected))
-            if items:
-                self._add_choice_section(_("Stored on the device"), "persistent-remappable-keys", persist, cid, items, divert)
+            self._persist_source = ("persistent-remappable-keys", persist, cid, divert, current_persist, is_diverted)
+            self._persist_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            self._persist_box.set_no_show_all(True)
+            self._persist_box.set_visible(False)
+            self._body.pack_start(self._persist_box, False, False, 0)
 
         # Reset button sensitivity
         has_resettable = (divert is not None and cid in divert.choices) or primary_setting is not None
@@ -447,6 +470,45 @@ class ActionPane(Gtk.Revealer):
                 if match:
                     any_visible = True
             header.set_visible(any_visible)
+
+        # Lazily populate matching "Stored on the device" choices only when searching (2+ chars)
+        if self._persist_box is not None and self._persist_source is not None:
+            for child in self._persist_box.get_children():
+                self._persist_box.remove(child)
+            if len(q) >= 2:
+                setting_name, setting, cid, divert, current_val, is_diverted = self._persist_source
+                matches = []
+                for choice in setting.choices.get(cid, ()):
+                    raw = str(choice)
+                    if q in raw.lower():
+                        pretty = self._pretty_action(_(raw))
+                        is_sel = (not is_diverted) and current_val is not None and int(choice) == int(current_val)
+                        matches.append((choice, pretty, is_sel))
+                        if len(matches) >= _MAX_SEARCH_PERSIST:
+                            break
+                if matches:
+                    self._persist_box.pack_start(_label(_("Stored on the device"), "sf-pane-section"), False, False, 0)
+                    for choice, display, is_selected in matches:
+                        btn = Gtk.Button()
+                        btn.get_style_context().add_class("sf-pane-item")
+                        if is_selected:
+                            btn.get_style_context().add_class("current")
+                        row_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                        row_box.pack_start(_label(display, ellipsize=True), True, True, 0)
+                        if is_selected:
+                            tick = _icon("object-select-symbolic", 14)
+                            tick.get_style_context().add_class("sf-pane-tick")
+                            row_box.pack_end(tick, False, False, 0)
+                        btn.add(row_box)
+                        btn.connect(
+                            "clicked",
+                            lambda _b, c=choice, s=setting, n=setting_name, d=divert: self._pick_action(s, n, cid, c, d),
+                        )
+                        self._persist_box.pack_start(btn, False, False, 0)
+                    self._persist_box.show_all()
+                    self._persist_box.set_visible(True)
+                    return
+            self._persist_box.set_visible(False)
 
     def _toggle_cmd_form(self):
         self._adding_cmd = not self._adding_cmd

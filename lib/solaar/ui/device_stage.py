@@ -17,6 +17,7 @@
 """A device picture with hotspots on its buttons, connected by lines to callouts on either side."""
 
 import math
+import threading
 
 import cairo
 import gi
@@ -78,21 +79,26 @@ def _load(path):
     return entry
 
 
+_settled_lock = threading.Lock()
+
+
 def _settled_surface(path, src_surf, src_w, src_h, target_w, target_h):
-    """Build and cache a 1:1 pre-filtered Cairo surface for fast resting paints."""
+    """Build and cache a 1:1 pre-filtered Cairo surface (safe to call off the main thread)."""
     key = (path, target_w, target_h)
-    surf = _settled_cache.get(key)
-    if surf is not None:
-        return surf
-    if len(_settled_cache) > 16:
-        _settled_cache.clear()
+    with _settled_lock:
+        surf = _settled_cache.get(key)
+        if surf is not None:
+            return surf
     out = cairo.ImageSurface(cairo.FORMAT_ARGB32, max(1, target_w), max(1, target_h))
     cr = cairo.Context(out)
     cr.scale(target_w / max(1, src_w), target_h / max(1, src_h))
     cr.set_source_surface(src_surf, 0, 0)
-    cr.get_source().set_filter(cairo.FILTER_BEST)
+    cr.get_source().set_filter(cairo.FILTER_GOOD)
     cr.paint()
-    _settled_cache[key] = out
+    with _settled_lock:
+        if len(_settled_cache) > 16:
+            _settled_cache.clear()
+        _settled_cache[key] = out
     return out
 
 
@@ -425,16 +431,26 @@ class DeviceStage(Gtk.Overlay):
 
         def _do_settle():
             self._settle_timer = None
-            if self._surface is None or not self._path:
+            path, surf, (sw, sh) = self._path, self._surface, self._src_size
+            if surf is None or not path:
                 return False
-            self._settled = _settled_surface(
-                self._path, self._surface, self._src_size[0], self._src_size[1], target_w, target_h
-            )
-            self._settled_size = (target_w, target_h)
-            self._area.queue_draw()
+
+            def _worker():
+                rendered = _settled_surface(path, surf, sw, sh, target_w, target_h)
+
+                def _apply():
+                    if self._path == path and self._surface is surf:
+                        self._settled = rendered
+                        self._settled_size = (target_w, target_h)
+                        self._area.queue_draw()
+                    return False
+
+                GLib.idle_add(_apply)
+
+            threading.Thread(target=_worker, name="stage-settle", daemon=True).start()
             return False
 
-        self._settle_timer = GLib.timeout_add(90, _do_settle)
+        self._settle_timer = GLib.timeout_add(120, _do_settle)
 
     # drawing
 

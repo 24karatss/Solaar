@@ -606,60 +606,70 @@ _FRAMES = {
 }
 
 
+def _compute_column_rect(spec, width, height, scroll=None):
+    """Return (x, y, w, h) for a settings column inside an overlay of size (width, height)."""
+    x, target_w, top = spec
+    if top == -1:
+        col_w = max(200, min(target_w, width - 32))
+        stack_dy = max(0, int((height - 686) / 2))
+        nat_h = 64
+        if scroll is not None:
+            child = scroll.get_child()
+            target = child.get_child() if isinstance(child, Gtk.Bin) and child.get_child() is not None else scroll
+            _min_h, nat_h = target.get_preferred_height_for_width(col_w)
+            nat_h = max(1, nat_h)
+        sh = min(nat_h, max(40, height - 44))
+        sx = int((width - col_w) / 2)
+        sy = max(0, height - 22 - stack_dy - sh)
+        return (sx, sy, col_w, sh)
+
+    if x is None:
+        col_w = max(280, min(target_w, width - 48))
+        sx = int((width - col_w) / 2)
+        stack_dy = max(0, int((height - 686) / 2)) if (top is not None and top > 32) else 0
+        sy = stack_dy + (int(top * min(1.0, height / 686.0)) if top is not None else 0)
+        sh = max(1, height - sy)
+        return (sx, sy, col_w, sh)
+
+    eff_w = min(950, width)
+    origin_x = int((width - eff_w) / 2)
+    pad = 24 if eff_w < 820 else 48
+    col_w = max(280, min(target_w, int(eff_w * 0.48) - pad // 2))
+    sx = origin_x + eff_w - pad - col_w
+    return (sx, 0, col_w, height)
+
+
 def _apply_column_layout(page, width, height):
     spec = getattr(page, "_column_spec", None)
     if spec is None or width <= 0 or height <= 0:
         return
-    layout_key = (spec, width, height)
-    if getattr(page, "_last_col_layout", None) == layout_key:
+    if getattr(page, "_last_col_spec", None) == spec:
         return
-    page._last_col_layout = layout_key
-    x, target_w, top = spec
+    page._last_col_spec = spec
+    x, _target_w, top = spec
     scroll, column = page._scroll, page._column
+    scroll.set_margin_start(0)
+    scroll.set_margin_end(0)
+    scroll.set_margin_top(0)
+    scroll.set_margin_bottom(0)
+    scroll.set_size_request(-1, -1)
+    column.set_size_request(-1, -1)
     if top == -1:
-        # Controls page with a picture: tight bottom strip so it never covers the stage or steals clicks
-        col_w = max(200, min(target_w, width - 32))
-        scroll.set_halign(Gtk.Align.CENTER)
-        scroll.set_valign(Gtk.Align.END)
-        scroll.set_margin_start(16)
-        scroll.set_margin_end(16)
-        scroll.set_margin_top(0)
-        scroll.set_margin_bottom(22)
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.NEVER)
-        scroll.set_size_request(col_w, -1)
-        column.set_size_request(col_w, -1)
         column.set_valign(Gtk.Align.END)
         column.set_margin_top(0)
         column.set_margin_bottom(0)
-        return
-
-    scroll.set_policy(Gtk.PolicyType.AUTOMATIC if x is None and top == 32 else Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-    scroll.set_valign(Gtk.Align.FILL)
-    scroll.set_margin_bottom(0)
-    if x is None:
-        col_w = max(280, min(target_w, width - 48))
-        scroll.set_halign(Gtk.Align.CENTER)
-        scroll.set_margin_start(0)
-        scroll.set_margin_end(0)
-        margin_top = int(top * min(1.0, height / 686.0)) if top is not None else 0
-        scroll.set_margin_top(margin_top)
-        scroll.set_size_request(col_w, -1)
-        column.set_size_request(col_w, -1)
+    elif x is None:
+        scroll.set_policy(Gtk.PolicyType.AUTOMATIC if top == 32 else Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         column.set_valign(Gtk.Align.START if top is not None else Gtk.Align.CENTER)
         column.set_margin_top(0)
         column.set_margin_bottom(24 if top is not None else 0)
     else:
-        pad = 24 if width < 820 else 48
-        col_w = max(280, min(target_w, int(width * 0.48) - pad // 2))
-        scroll.set_halign(Gtk.Align.END)
-        scroll.set_margin_start(0)
-        scroll.set_margin_end(pad)
-        scroll.set_margin_top(0)
-        scroll.set_size_request(col_w, -1)
-        column.set_size_request(col_w, -1)
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         column.set_valign(Gtk.Align.CENTER)
         column.set_margin_top(20)
         column.set_margin_bottom(20)
+    page.queue_resize()
 
 
 def _stage_page(column, with_links=False):
@@ -691,12 +701,23 @@ def _stage_page(column, with_links=False):
     if links is not None:
         scroll.get_vadjustment().connect("value-changed", lambda *_a: links.queue_draw())
 
-    def _on_alloc(_w, alloc):
-        _apply_column_layout(overlay, alloc.width, alloc.height)
-        if links is not None:
-            links.queue_draw()
+    def _on_get_child_position(_ov, widget, alloc):
+        if widget is not scroll:
+            return False
+        spec = getattr(overlay, "_column_spec", None)
+        if spec is None:
+            return False
+        ov_alloc = overlay.get_allocation()
+        w, h = ov_alloc.width, ov_alloc.height
+        if w <= 1 or h <= 1:
+            return False
+        sx, sy, sw, sh = _compute_column_rect(spec, w, h, scroll)
+        alloc.x, alloc.y, alloc.width, alloc.height = sx, sy, sw, sh
+        return True
 
-    overlay.connect("size-allocate", _on_alloc)
+    overlay.connect("get-child-position", _on_get_child_position)
+    if links is not None:
+        overlay.connect("size-allocate", lambda *_a: links.queue_draw())
     overlay._stage, overlay._icon, overlay._scroll, overlay._column, overlay._links = stage, icon, scroll, column, links
     overlay._column_spec = None
     return overlay

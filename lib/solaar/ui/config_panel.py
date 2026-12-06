@@ -1621,7 +1621,7 @@ def _group(page, title):
         top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         heading = Gtk.Label(label=_(title), xalign=0)
         heading.get_style_context().add_class("sf-group-title")
-        if title == "Keyboard":
+        if title in ("Keyboard", "Backlight"):
             heading.set_no_show_all(True)
             heading.set_visible(False)
         top.pack_start(heading, False, False, 0)

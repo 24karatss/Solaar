@@ -290,12 +290,15 @@ def signed(bytes_: bytes) -> int:
 
 
 def xy_direction(_x, _y):
-    # normalize x and y
+    # normalize x and y; give cardinal swipes a forgiving ±35.5° cone (sin 35.5° ≈ 0.58)
+    # so slightly angled Up/Down/Left/Right swipes don't fall into unmatched diagonals
     m = math.sqrt((_x * _x) + (_y * _y))
     if m == 0:
         return "noop"
-    x = round(_x / m)
-    y = round(_y / m)
+    nx = _x / m
+    ny = _y / m
+    x = 1 if nx >= 0.58 else (-1 if nx <= -0.58 else 0)
+    y = 1 if ny >= 0.58 else (-1 if ny <= -0.58 else 0)
     if x < 0 and y < 0:
         return "Mouse Up-left"
     elif x > 0 > y:
@@ -1164,11 +1167,13 @@ class KeyPress(Action):
                 simulate_key(sk, direction)
 
     def keyDown(self, keysyms_, modifiers):
-        for k in keysyms_:
+        for i, k in enumerate(keysyms_):
             (keycode, level) = keysym_to_keycode(k, modifiers)
             if keycode is None:
                 logger.warning("rule KeyPress key symbol not currently available %s", self)
             elif self.action != CLICK or self.needed(keycode, modifiers):  # only check needed when clicking
+                if i > 0:
+                    time.sleep(0.004)  # let Wayland/Mutter register modifier state before the next key
                 self.mods(level, modifiers, _KEY_PRESS)
                 simulate_key(keycode, _KEY_PRESS)
 
@@ -1192,6 +1197,8 @@ class KeyPress(Action):
                 )
             if self.action != RELEASE:
                 self.keyDown(self.key_symbols, current)
+            if self.action == CLICK:
+                time.sleep(0.02)  # prevent Wayland compositors from dropping 0ms uinput press+release bursts
             if self.action != DEPRESS:
                 self.keyUp(reversed(self.key_symbols), current)
             time.sleep(0.01)

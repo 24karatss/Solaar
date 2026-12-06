@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import enum
 import logging
+import math
 import socket
 import struct
 import traceback
@@ -950,9 +951,18 @@ class MouseGesturesXY(settings.RawXYProcessing):
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug("mouse gesture key event %d %s", key, self.data)
 
+    # Minimum Euclidean displacement (~4.5 mm at 5 units/cm) before a thumb press
+    # counts as a directional swipe rather than a plain click. Prevents small
+    # side-button push nudges from turning clicks into unmatched micro-swipes.
+    _GESTURE_DEADZONE = 2.2
+
     def push_mouse_event(self):
-        x = int(self.dx)
-        y = int(self.dy)
+        if math.hypot(self.dx, self.dy) < self._GESTURE_DEADZONE:
+            self.dx = 0.0
+            self.dy = 0.0
+            return
+        x = round(self.dx)
+        y = round(self.dy)
         if x == 0 and y == 0:
             return
         self.data.append(0)

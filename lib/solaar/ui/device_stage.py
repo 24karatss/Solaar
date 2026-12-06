@@ -312,41 +312,51 @@ class DeviceStage(Gtk.Overlay):
             fx, fy, fw, fh = self._frame
             scale_x = min(1.0, width / 950.0)
             if fx is None:
+                # Stacked layout (e.g. MX Keys Mini Backlight): vertically centre the whole
+                # keyboard + card composition when the window is taller than the 686px design frame.
                 eff_fw = fw * scale_x
                 eff_fh = min(fh, max(120, height * 0.42))
                 scale = min(eff_fw / pw, eff_fh / ph, max(0.05, (height - 24) / ph))
                 iw, ih = pw * scale, ph * scale
                 ix = (width - iw) / 2
-                iy = max(16, fy * min(1.0, height / _DESIGN_H) + (eff_fh - ih) / 2)
+                stack_dy = max(0.0, (height - _DESIGN_H) / 2)
+                iy = max(16, stack_dy + fy * min(1.0, height / _DESIGN_H) + (eff_fh - ih) / 2)
             else:
-                pad = 24 if width < 820 else 48
-                col_reserve = min(420, max(388, int(width * 0.52))) + pad + 20
-                max_left_w = max(110, width - col_reserve - 20)
-                eff_fw = min(fw * scale_x, max_left_w)
+                # Cap effective canvas width to 950px on wide/maximized screens so device and settings stay paired
+                eff_w = min(950, width)
+                origin_x = (width - eff_w) / 2
+                pad = 24 if eff_w < 820 else 48
+                col_reserve = min(420, max(388, int(eff_w * 0.52))) + pad + 20
+                max_left_w = max(110, eff_w - col_reserve - 20)
+                eff_fw = min(fw * min(1.0, eff_w / 950.0), max_left_w)
                 eff_fh = fh * min(1.0, eff_fw / max(1.0, fw))
                 scale = min(eff_fw / pw, eff_fh / ph, max(0.05, (height - 24) / ph))
                 iw, ih = pw * scale, ph * scale
-                ix = max(16, (width - col_reserve - iw) / 2)
+                ix = origin_x + max(16, (eff_w - col_reserve - iw) / 2)
                 iy = max(12, (height - ih) / 2)
             layout["image"] = (ix, iy, iw, ih)
             return layout
 
         if landscape:
-            margin = 12 if width < 680 else (16 if width < 780 else _KEYS_MARGIN)
-            gap = 4 if width < 680 else _KEY_CALLOUT_GAP
+            # Cap effective canvas width to 950px on wide/maximized screens so callouts stay framed above the keyboard
+            eff_w = min(950, width)
+            origin_x = (width - eff_w) / 2
+            margin = 12 if eff_w < 680 else (16 if eff_w < 780 else _KEYS_MARGIN)
+            gap = 4 if eff_w < 680 else _KEY_CALLOUT_GAP
             n = len(self._spots)
             top_count = max(1, (n + 1) // 2)
-            usable_w = max(200, width - 2 * margin)
+            usable_w = max(200, eff_w - 2 * margin)
             max_cw = (usable_w - gap * max(0, top_count - 1)) / top_count
             cw = max(56, min(_KEY_CALLOUT_WIDTH, int(max_cw)))
 
             row_h = max(heights.values(), default=50)
-            row0_y = max(16, _KEYS_ROWS[0] + max(0, int(dy * 0.35)))
+            stack_dy = max(0, int((height - _DESIGN_H) / 2))
+            row0_y = max(16, _KEYS_ROWS[0] + stack_dy)
             row1_y = row0_y + row_h + 10
-            bottom_reserve = 112
+            bottom_reserve = 112 + stack_dy
             top_img_y = row1_y + row_h + 36
             avail_h = max(130, height - top_img_y - bottom_reserve)
-            avail_w = min(_KEYS_IMAGE[2], max(200, width - 2 * margin))
+            avail_w = min(_KEYS_IMAGE[2], max(200, eff_w - 2 * margin))
             scale = min(avail_w / pw, avail_h / ph)
             iw, ih = pw * scale, ph * scale
             ix = (width - iw) / 2
@@ -368,18 +378,20 @@ class DeviceStage(Gtk.Overlay):
             else:
                 step = 0
             for i, (spot, hx, hy) in enumerate(spots):
-                cx = margin + cw / 2 + i * step if n > 1 else width / 2
+                cx = origin_x + margin + cw / 2 + i * step if n > 1 else width / 2
                 y = row0_y if i % 2 == 0 else row1_y
                 ch = heights[spot.cid]
                 layout["callouts"][spot.cid] = (cx - cw / 2, y, cw, ch)
                 layout["lines"].append((spot.cid, (cx, y + ch), (cx, elbow_y), (hx, hy)))
             return layout
 
-        # Portrait / mouse Buttons frame
-        cw = max(112, min(self._callout_width, int((width - 200) / 2.2))) if width < 780 else self._callout_width
-        side_margin = max(12, min(_BUTTONS_CALLOUT_X, int((width - 2 * cw - 260) / 2)))
-        side_gap = 16 if width < 780 else 36
-        avail_w = max(120, min(_BUTTONS_IMAGE[2], width - 2 * (side_margin + cw + side_gap)))
+        # Portrait / mouse Buttons frame: cap effective canvas width to 950px so callouts stay close to the mouse
+        eff_w = min(950, width)
+        origin_x = (width - eff_w) / 2
+        cw = max(112, min(self._callout_width, int((eff_w - 200) / 2.2))) if eff_w < 780 else self._callout_width
+        side_margin = max(12, min(_BUTTONS_CALLOUT_X, int((eff_w - 2 * cw - 260) / 2)))
+        side_gap = 16 if eff_w < 780 else 36
+        avail_w = max(120, min(_BUTTONS_IMAGE[2], eff_w - 2 * (side_margin + cw + side_gap)))
         avail_h = max(160, min(_BUTTONS_IMAGE[3], height - 2 * _MARGIN - 42))
         scale = min(avail_w / pw, avail_h / ph)
         iw, ih = pw * scale, ph * scale
@@ -402,7 +414,7 @@ class DeviceStage(Gtk.Overlay):
                 _MARGIN,
                 max(_MARGIN + 60, height - _MARGIN - 42),
             )
-            x = side_margin if side < 0 else width - side_margin - cw
+            x = origin_x + side_margin if side < 0 else origin_x + eff_w - side_margin - cw
             x = min(x, ix - side_gap - cw) if side < 0 else max(x, ix + iw + side_gap)
             x = max(8, min(x, width - cw - 8))
             for (spot, hx, hy), y in zip(group, ys):

@@ -258,5 +258,32 @@ class TestOSD(unittest.TestCase):
                 osd._led_paths, osd._last_caps = orig_paths, orig_last
 
 
+class TestGestureReliability(unittest.TestCase):
+    def test_gesture_deadzone_ignores_small_click_nudges(self):
+        from logitech_receiver import settings_templates
+
+        g = settings_templates.MouseGesturesXY.__new__(settings_templates.MouseGesturesXY)
+        g.initialize_data()
+        g.data = [208]
+        # Small ~3mm thumb-button push nudge (dx=1.5, dy=0.8 -> hypot=1.7 < 2.2) stays a clean click
+        g.dx, g.dy = 1.5, 0.8
+        g.push_mouse_event()
+        self.assertEqual(g.data, [208])
+
+        # Intentional downward swipe (dy=8.0) pushes a movement event
+        g.dx, g.dy = 1.0, 8.0
+        g.push_mouse_event()
+        self.assertEqual(g.data, [208, 0, 1, 8])
+
+    def test_xy_direction_forgiving_cardinal_cone(self):
+        from logitech_receiver import diversion
+
+        # Slightly angled downward swipe (~30° off vertical) still resolves cleanly to Mouse Down
+        self.assertEqual(diversion.xy_direction(5, 9), "Mouse Down")
+        self.assertEqual(diversion.xy_direction(-5, 9), "Mouse Down")
+        # Intentional 45° diagonal still resolves to diagonal
+        self.assertEqual(diversion.xy_direction(10, 10), "Mouse Down-right")
+
+
 if __name__ == "__main__":
     unittest.main()

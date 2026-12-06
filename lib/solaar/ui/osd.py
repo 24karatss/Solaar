@@ -286,7 +286,7 @@ def _rounded_rect(cr, x, y, w, h, r):
     cr.close_path()
 
 
-def _draw_osd_pill(cr, width, height, icon_pixbuf, label, level, active):
+def _draw_osd_pill(cr, width, height, icon_pixbuf, label, level, active, alpha=1.0):
     """Render a sleek GNOME-style translucent dark capsule OSD pill using Cairo."""
     import cairo
     import gi
@@ -302,6 +302,12 @@ def _draw_osd_pill(cr, width, height, icon_pixbuf, label, level, active):
     cr.set_source_rgba(0, 0, 0, 0)
     cr.paint()
     cr.set_operator(cairo.OPERATOR_OVER)
+
+    alpha = max(0.0, min(1.0, float(alpha)))
+    if alpha <= 0.0:
+        return
+    if alpha < 1.0:
+        cr.push_group()
 
     radius = height / 2.0
     # Dark translucent capsule matching GNOME Shell's native dark OSD
@@ -384,6 +390,10 @@ def _draw_osd_pill(cr, width, height, icon_pixbuf, label, level, active):
             cr.set_source_rgba(1.0, 1.0, 1.0, 0.22)
         cr.fill()
 
+    if alpha < 1.0:
+        cr.pop_group_to_source()
+        cr.paint_with_alpha(alpha)
+
 
 def _load_symbolic_icon(icon_name, size=22):
     import gi
@@ -416,6 +426,7 @@ def _pill_size(level):
 
 
 def _run_helper():
+    import cairo
     import gi
 
     gi.require_version("Gtk", "3.0")
@@ -423,29 +434,10 @@ def _run_helper():
     from gi.repository import Gdk
     from gi.repository import Gtk
 
-    win = Gtk.Window(type=Gtk.WindowType.POPUP)
-    win.set_decorated(False)
-    win.set_resizable(False)
-    win.set_skip_taskbar_hint(True)
-    win.set_skip_pager_hint(True)
-    win.set_accept_focus(False)
-    win.set_focus_on_map(False)
-    win.set_keep_above(True)
-    win.set_app_paintable(True)
-    win.set_type_hint(Gdk.WindowTypeHint.NOTIFICATION)
-
-    screen = win.get_screen()
-    visual = screen.get_rgba_visual() if screen else None
-    if visual is not None:
-        win.set_visual(visual)
-
-    state = {"icon": None, "icon_name": None, "label": "", "level": None, "active": True}
+    state = {"icon": None, "icon_name": None, "label": "", "level": None, "active": True, "alpha": 1.0}
     icon_cache = {}
     timers = {"hold": None, "fade": None}
-    fade_alpha = [1.0]
-
-    area = Gtk.DrawingArea()
-    win.add(area)
+    current = {"win": None, "area": None, "size": (0, 0)}
 
     def _on_draw(widget, cr):
         alloc = widget.get_allocation()
@@ -457,10 +449,9 @@ def _run_helper():
             state["label"],
             state["level"],
             state["active"],
+            alpha=state["alpha"],
         )
         return False
-
-    area.connect("draw", _on_draw)
 
     def _cancel_timers():
         for k in ("hold", "fade"):
@@ -468,23 +459,44 @@ def _run_helper():
                 GLib.source_remove(timers[k])
                 timers[k] = None
 
+    def _destroy_window():
+        """Completely destroy the X11/XWayland window so no stale surface can ever linger."""
+        win = current["win"]
+        current["win"] = None
+        current["area"] = None
+        current["size"] = (0, 0)
+        if win is not None:
+            try:
+                win.hide()
+                win.destroy()
+            except Exception:
+                pass
+            display = Gdk.Display.get_default()
+            if display is not None:
+                display.flush()
+
     def _fade_step():
-        fade_alpha[0] -= 0.12
-        if fade_alpha[0] <= 0.0:
+        win = current["win"]
+        area = current["area"]
+        if win is None or area is None:
             timers["fade"] = None
-            win.hide()
-            win.set_opacity(1.0)
             return False
-        win.set_opacity(max(0.0, fade_alpha[0]))
+        state["alpha"] -= 0.14
+        if state["alpha"] <= 0.0:
+            timers["fade"] = None
+            state["alpha"] = 0.0
+            _destroy_window()
+            return False
+        area.queue_draw()
         return True
 
     def _start_fade():
         timers["hold"] = None
-        fade_alpha[0] = 1.0
+        state["alpha"] = 1.0
         timers["fade"] = GLib.timeout_add(16, _fade_step)
         return False
 
-    def _position_bottom_center(w, h):
+    def _position_bottom_center(win, w, h):
         display = Gdk.Display.get_default()
         mon = None
         if display is not None:
@@ -504,6 +516,44 @@ def _run_helper():
             y = geo.y + geo.height - h - 96
             win.move(x, y)
 
+    def _ensure_window(w, h):
+        # Recreate window if none exists or pill size changed (avoids XWayland resize artefacts)
+        if current["win"] is not None and current["size"] == (w, h):
+            return current["win"], current["area"]
+        _destroy_window()
+        win = Gtk.Window(type=Gtk.WindowType.POPUP)
+        win.set_decorated(False)
+        win.set_resizable(False)
+        win.set_skip_taskbar_hint(True)
+        win.set_skip_pager_hint(True)
+        win.set_accept_focus(False)
+        win.set_focus_on_map(False)
+        win.set_keep_above(True)
+        win.set_app_paintable(True)
+        win.set_type_hint(Gdk.WindowTypeHint.NOTIFICATION)
+
+        screen = win.get_screen()
+        visual = screen.get_rgba_visual() if screen else None
+        if visual is not None:
+            win.set_visual(visual)
+
+        area = Gtk.DrawingArea()
+        area.set_size_request(w, h)
+        area.connect("draw", _on_draw)
+        win.add(area)
+        win.set_default_size(w, h)
+
+        def _make_click_through(widget):
+            gdk_win = widget.get_window()
+            if gdk_win is not None:
+                gdk_win.input_shape_combine_region(cairo.Region(), 0, 0)
+
+        win.connect("realize", _make_click_through)
+        current["win"] = win
+        current["area"] = area
+        current["size"] = (w, h)
+        return win, area
+
     def _show_payload(data):
         icon_name = data.get("icon") or "input-keyboard-symbolic"
         if icon_name not in icon_cache:
@@ -513,34 +563,59 @@ def _run_helper():
         state["label"] = data.get("label") or ""
         state["level"] = data.get("level")
         state["active"] = bool(data.get("active", True))
+        state["alpha"] = 1.0
 
         w, h = _pill_size(state["level"])
-        area.set_size_request(w, h)
-        win.resize(w, h)
-        _position_bottom_center(w, h)
+        win, area = _ensure_window(w, h)
+        _position_bottom_center(win, w, h)
         _cancel_timers()
-        win.set_opacity(1.0)
         win.show_all()
         area.queue_draw()
-        timers["hold"] = GLib.timeout_add(1500, _start_fade)
+        timers["hold"] = GLib.timeout_add(1400, _start_fade)
+
+    fd = sys.stdin.fileno()
+    os.set_blocking(fd, False)
+    buf = bytearray()
 
     def _on_stdin(_source, condition):
         if condition & (GLib.IO_HUP | GLib.IO_ERR):
-            Gtk.main_quit()
-            return False
-        line = sys.stdin.readline()
-        if not line:
+            _cancel_timers()
+            _destroy_window()
             Gtk.main_quit()
             return False
         try:
-            data = json.loads(line)
-            if isinstance(data, dict):
-                _show_payload(data)
-        except Exception:
-            pass
+            chunk = os.read(fd, 4096)
+        except BlockingIOError:
+            return True
+        except OSError:
+            _cancel_timers()
+            _destroy_window()
+            Gtk.main_quit()
+            return False
+        if not chunk:
+            _cancel_timers()
+            _destroy_window()
+            Gtk.main_quit()
+            return False
+        buf.extend(chunk)
+        last_payload = None
+        while b"\n" in buf:
+            idx = buf.index(b"\n")
+            raw = bytes(buf[:idx])
+            del buf[: idx + 1]
+            if not raw.strip():
+                continue
+            try:
+                parsed = json.loads(raw.decode("utf-8", errors="replace"))
+                if isinstance(parsed, dict):
+                    last_payload = parsed
+            except Exception:
+                pass
+        if last_payload is not None:
+            _show_payload(last_payload)
         return True
 
-    GLib.io_add_watch(sys.stdin, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, _on_stdin)
+    GLib.io_add_watch(fd, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, _on_stdin)
     Gtk.main()
 
 
